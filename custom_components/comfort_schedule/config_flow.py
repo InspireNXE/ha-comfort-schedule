@@ -21,7 +21,14 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
-from homeassistant.const import ATTR_FRIENDLY_NAME, ATTR_TEMPERATURE, CONF_NAME, UnitOfTemperature
+from homeassistant.const import (
+    ATTR_FRIENDLY_NAME,
+    ATTR_TEMPERATURE,
+    CONF_NAME,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    UnitOfTemperature,
+)
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers import entity_registry as er
@@ -306,6 +313,16 @@ def flatten(user_input: dict[str, Any]) -> dict[str, Any]:
 class ComfortScheduleOptionsFlow(OptionsFlow):
     """Deadband, notifications, holds, health, Heat/Cool, presence, energy, learning, more thermostats."""
 
+    def _fallback_shown(self) -> bool:
+        """The Off fallback field is offered when the main thermostat or a follower has no native Off."""
+        if not _has_native_off(self.hass.states.get(self.config_entry.data.get(CONF_CLIMATE))):
+            return True
+        for entity_id in self.config_entry.options.get(CONF_FOLLOWERS) or []:
+            state = self.hass.states.get(entity_id)
+            if state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN) and not _has_native_off(state):
+                return True
+        return False
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -317,9 +334,9 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                     if key not in data and key in self.config_entry.options:
                         data[key] = self.config_entry.options[key]
             source_state = self.hass.states.get(self.config_entry.data.get(CONF_CLIMATE))
-            native_off = _has_native_off(source_state)
+            fallback_shown = self._fallback_shown()
             if (
-                native_off
+                not fallback_shown
                 and CONF_OFF_FALLBACK not in data
                 and CONF_OFF_FALLBACK in self.config_entry.options
             ):
@@ -329,7 +346,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
             if source_state is not None:
                 low = _float(source_state.attributes.get(ATTR_MIN_TEMP), low)
                 high = _float(source_state.attributes.get(ATTR_MAX_TEMP), high)
-            if not native_off and fallback is not None and not _valid_number_between(fallback, low, high):
+            if fallback_shown and fallback is not None and not _valid_number_between(fallback, low, high):
                 errors[CONF_OFF_FALLBACK] = "fallback_out_of_range"
             elif data.get(CONF_PRESENCE) and (
                 data.get(CONF_AWAY_HEAT) is None or (cooling and data.get(CONF_AWAY_COOL) is None)
@@ -348,7 +365,6 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
         source = self.config_entry.data.get(CONF_CLIMATE)
         cooling = bool(opts.get(CONF_COOLING_ENABLED, True))
         source_state = self.hass.states.get(source) if source else None
-        native_off = _has_native_off(source_state)
         source_low = _float(source_state.attributes.get(ATTR_MIN_TEMP), low) if source_state else low
         source_high = _float(source_state.attributes.get(ATTR_MAX_TEMP), high) if source_state else high
 
@@ -367,7 +383,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                 req(CONF_COOLING_ENABLED, True): BooleanSelector(),
                 **(
                     {opt(CONF_OFF_FALLBACK): _degrees(unit, source_low, source_high, 0.5)}
-                    if not native_off else {}
+                    if self._fallback_shown() else {}
                 ),
                 **({
                     req(CONF_DEADBAND, unit_defaults(unit)[4]): _degrees(unit, 0.5, 10, 0.5)

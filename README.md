@@ -123,7 +123,7 @@ Add the integration once per thermostat, or put several thermostats on one sched
 |---|---|---|---|
 | | Send HVAC warnings to | none | Warnings also go to Repairs. |
 | | This system provides cooling | on | Turn off for a heating-only schedule and UI. |
-| | Off fallback temperature | none | Emulates Off on devices that only provide Heat. Shown only when the main thermostat has no native Off mode. |
+| | Off fallback temperature | none | Emulates Off on devices that only provide Heat. Shown when the main thermostat, or any other thermostat on the schedule, has no native Off mode. |
 | | Minimum gap between heat and cool | 3°F / 1.5°C | |
 | | Manual changes hold | until the next period | |
 | HVAC health | Warn about HVAC problems | on | Off turns off all three warnings below. Runs are still tracked. |
