@@ -388,9 +388,9 @@ async def run():
 
 
 # --- Health: "not heating / not cooling" warnings, driven through the real controller.
-async def health_make(temp=68, sp=70):
+async def health_make(temp=68, sp=70, options=None):
     hass = Hass(["off", "heat", "cool"])
-    entry = types.SimpleNamespace(entry_id="h1", title="Test", options={"deadband": 3},
+    entry = types.SimpleNamespace(entry_id="h1", title="Test", options={"deadband": 3, **(options or {})},
         data={"climate_entity": SRC, "initial_schedule": [[{"start": 0, "heat": sp, "cool": 76, "label": "Home"}] for _ in range(7)]})
     c = controller_mod.ComfortController(hass, entry); hass.controller = c
     sent = []
@@ -439,7 +439,7 @@ async def run_health():
     check("health: ...and wrong_way once it lasts longer than 10 min", c.health.problem == "wrong_way" and len(sent) == 1, sent)
 
     # Documented: AC holding a hot room flat this long is flagged.
-    hass, c, sent = await health_cool(77)
+    hass, c, sent = await health_cool(78)
     health_step(hass, c, 70)
     check("health: AC flat 70 min raises no_progress", c.health.problem == "no_progress", sent)
 
@@ -456,10 +456,32 @@ async def run_health():
     health_step(hass, c, 30, current_temperature=70)
     check("health: idle with the room at the set point clears it", c.health.problem is None, c.health.problem)
 
-    hass, c, sent = await health_make(69.5)
+    hass, c, sent = await health_make(68.5)
     hass.set_source(hvac_action="heating"); health_step(hass, c, 50); health_step(hass, c, 5, hvac_action="idle")
-    hass.set_source(hvac_action="heating"); health_step(hass, c, 8, current_temperature=70.0); health_step(hass, c, 5, hvac_action="idle")
-    check("health: next run reaches the set point with +0.5, cleared", c.health.problem is None and sent[-1].endswith("back to normal"), sent)
+    check("health: 1.5° short of the set point, flat 50 min raises", c.health.problem == "no_progress", sent)
+    hass.set_source(hvac_action="heating"); health_step(hass, c, 8, current_temperature=69.0); health_step(hass, c, 5, hvac_action="idle")
+    check("health: next run gets within 1° with +0.5, cleared", c.health.problem is None and sent[-1].endswith("back to normal"), sent)
+
+    # Variable-speed heat pumps run for hours holding the room just short of the set point.
+    hass, c, sent = await health_make(69.2)
+    hass.set_source(hvac_action="heating"); health_step(hass, c, 360)
+    check("health: heating 6 h flat 0.8° under the set point, no alerts", c.health.problem is None and sent == [], sent)
+    health_step(hass, c, 0, current_temperature=68.9); health_step(hass, c, 1)
+    check("health: ...but drifting more than 1° away raises", c.health.problem == "no_progress", c.health.problem)
+    hass, c, sent = await health_cool(76.8)
+    health_step(hass, c, 240)
+    check("health: AC 4 h flat 0.8° over the set point, no alerts", c.health.problem is None and sent == [], sent)
+
+    # Health warnings turned off: runs are tracked, never warned about.
+    ISSUES.pop("hvac_problem_h1", None)  # left open by an earlier check on the same entry id
+    hass, c, sent = await health_make(68, options={"health_warnings": False})
+    hass.set_source(hvac_action="heating"); health_step(hass, c, 120)
+    check("health off: heating 2 h flat, no warning", c.health.problem is None and sent == [] and "hvac_problem_h1" not in ISSUES, sent)
+    check("health off: the run is still tracked", c.health.run_minutes() == 120 and c.health.action == "heating", c.health.as_dict())
+    hass, c, sent = await health_cool(75)
+    c.entry.options = {**c.entry.options, "health_warnings": False}
+    health_step(hass, c, 15, current_temperature=77); health_step(hass, c, 20)
+    check("health off: the wrong way isn't warned about either", c.health.problem is None and sent == [], sent)
 
     hass, c, sent = await health_make(68)
     hass.set_source(hvac_action="heating"); health_step(hass, c, 50)
@@ -666,6 +688,16 @@ async def run_features():
     c._check_trend()
     at(2026, 10, 9, 0, 0, 1); c._midnight(None)
     check("no runs for two weeks: the warning clears at midnight", "hvac_slowdown_f7_heat" not in ISSUES and not c.trend, c.trend)
+    at(2026, 9, 24, 12)
+    hass, c, sent = await feature_make(entry_id="f7b")
+    now = CLOCK["now"]
+    c.learning.samples = samples(range(20, 30), 4.0, 40) + samples(range(0, 10), 2.5, 40)
+    c._check_trend()
+    c.entry.options = {**c.entry.options, "health_warnings": False}
+    c._check_trend()
+    check("health warnings off: an open slowdown warning clears", "hvac_slowdown_f7b_heat" not in ISSUES and not c.trend and len(sent) == 1, (c.trend, sent))
+    c._check_trend()
+    check("...and a slowdown isn't raised while they're off", "hvac_slowdown_f7b_heat" not in ISSUES and not c.trend and len(sent) == 1, (c.trend, sent))
 
     # Suggestions from repeated manual changes (Wed, Thu, Fri).
     hass, c, _ = await feature_make(entry_id="f8")

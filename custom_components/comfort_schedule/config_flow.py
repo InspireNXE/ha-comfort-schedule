@@ -59,6 +59,7 @@ from .const import (
     CONF_FOLLOWERS,
     CONF_SIMILAR_WEATHER,
     CONF_FORCE_EMULATION,
+    CONF_HEALTH_WARNINGS,
     CONF_HEAT_COST,
     CONF_HEAT_MINUTES,
     CONF_HOLD_DEFAULT,
@@ -376,6 +377,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                 ),
                 vol.Required("health"): group(
                     {
+                        req(CONF_HEALTH_WARNINGS, True): BooleanSelector(),
                         req(CONF_HEAT_MINUTES, DEFAULT_HEAT_MINUTES): _minutes(15, 240),
                         **({req(CONF_COOL_MINUTES, DEFAULT_COOL_MINUTES): _minutes(15, 240)} if cooling else {}),
                         req(CONF_MIN_PROGRESS, DEFAULT_MIN_PROGRESS.get(unit, 1.0)): _degrees(unit, 0.2, 5, 0.1),

@@ -3065,12 +3065,15 @@
       // The run comes first; with nothing wrong with it, an open slowdown or filter warning
       // still keeps the strip from saying all is well.
       const slowKinds = Object.keys((a.learning || {}).slowdown || {});
+      const warningsOff = rules.warnings === false;
       const notice = health.problem ? "" : slowKinds.length ? "Getting slower" : (a.filter || {}).due ? "Filter due" : "";
       const lead = health.problem
         ? `<ha-icon icon="mdi:alert-circle-outline"></ha-icon>${health.problem === "wrong_way" ? "Wrong way" : "No progress"}`
         : notice
           ? `<ha-icon icon="mdi:alert-outline"></ha-icon>${notice}`
-          : `<ha-icon icon="mdi:check-circle-outline"></ha-icon>Normal`;
+          : warningsOff
+            ? `<ha-icon icon="mdi:bell-off-outline"></ha-icon>Not watching`
+            : `<ha-icon icon="mdi:check-circle-outline"></ha-icon>Normal`;
       let what;
       if (running) {
         const sign = progress !== null ? `${progress >= 0 ? "+" : ""}${progress}${unit} so far` : "";
@@ -3080,7 +3083,7 @@
       } else {
         what = "Idle";
       }
-      const limit = running ? `${health.action === "heating" ? rules.heat_minutes ?? 45 : rules.cool_minutes ?? 60} min limit` : "";
+      const limit = running && !warningsOff ? `${health.action === "heating" ? rules.heat_minutes ?? 45 : rules.cool_minutes ?? 60} min limit` : "";
       const choices = [...new Set([3, 12, 24, hours])].sort((m, n) => m - n);
 
       // Runs getting slower than they used to, in similar weather.
@@ -3125,9 +3128,11 @@
           ${slow.map((w) => `<div class="detail slow"><ha-icon icon="mdi:speedometer-slow"></ha-icon><span>${esc(w)}</span></div>`).join("")}
           ${filterRow}
           <div class="rules">
-            <div>${cooling ? `Warns after ${rules.heat_minutes ?? 45} min heating or ${rules.cool_minutes ?? 60} min cooling` : `Warns after ${rules.heat_minutes ?? 45} min heating`} with under ${rules.min_progress ?? 1}${esc(unit)} of progress,
-              or ${rules.wrong_way ?? 0.8}${esc(unit)} the wrong way for over 10 min.</div>
-            <div>${rules.notify_entity ? `Warnings go to ${esc(rules.notify_entity)} and Settings › Repairs.` : "Warnings appear under Settings › Repairs."}</div>
+            ${warningsOff
+              ? `<div>Health warnings are turned off in the integration's options. Runs are still shown and tracked.</div>`
+              : `<div>${cooling ? `Warns after ${rules.heat_minutes ?? 45} min heating or ${rules.cool_minutes ?? 60} min cooling` : `Warns after ${rules.heat_minutes ?? 45} min heating`} with under ${rules.min_progress ?? 1}${esc(unit)} of progress
+              (unless within that of the set point), or ${rules.wrong_way ?? 0.8}${esc(unit)} the wrong way for over 10 min.</div>
+            <div>${rules.notify_entity ? `Warnings go to ${esc(rules.notify_entity)} and Settings › Repairs.` : "Warnings appear under Settings › Repairs."}</div>`}
             ${rates.length ? `<div>Lately ${rates.join(", ")}.</div>` : ""}
           </div>
         </ha-card>`

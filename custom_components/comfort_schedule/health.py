@@ -153,15 +153,21 @@ class HealthMonitor:
             self._c.async_notify_listeners()
 
     def _at_target(self, action: str | None = None) -> bool:
-        """The room reached the set point for this run (so the run did its job)."""
+        """The room is at (or close to) the set point for this run, so the run is doing its job.
+
+        Within "progress that counts" of the set point counts: a variable-speed heat pump
+        can run for hours holding the room just short of it, which isn't a problem. A system
+        that has stopped working lets the room drift further away, and still gets flagged.
+        """
         action = action or self.action
         temp = self.last_temp
         if temp is None:
             return False
+        near = self._c.min_progress
         if action == HVACAction.HEATING:
-            return self.heat_target is not None and temp >= self.heat_target
+            return self.heat_target is not None and temp >= self.heat_target - near
         if action == HVACAction.COOLING:
-            return self.cool_target is not None and temp <= self.cool_target
+            return self.cool_target is not None and temp <= self.cool_target + near
         return False
 
     def _worked(self) -> bool:
@@ -201,6 +207,8 @@ class HealthMonitor:
             if self._worked():
                 self._clear()
             return
+        if not self._c.health_warnings:
+            return  # runs are still tracked (runtime, learning), just never warned about
 
         now = dt_util.utcnow()
         if minutes >= WRONG_WAY_MIN_MINUTES and progress <= -self._c.wrong_way:

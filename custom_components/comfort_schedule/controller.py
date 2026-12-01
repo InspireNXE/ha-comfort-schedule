@@ -70,6 +70,7 @@ from .const import (
     CONF_FORCE_EMULATION,
     CONF_COOL_MINUTES,
     CONF_DEADBAND,
+    CONF_HEALTH_WARNINGS,
     CONF_HEAT_COST,
     CONF_HEAT_MINUTES,
     CONF_HOLD_DEFAULT,
@@ -331,6 +332,11 @@ class ComfortController:
     @property
     def hold_default(self) -> str:
         return str(self._opt(CONF_HOLD_DEFAULT, DEFAULT_HOLD))
+
+    @property
+    def health_warnings(self) -> bool:
+        """Warn about runs that don't work or are getting slower (runs are still tracked when off)."""
+        return bool(self._opt(CONF_HEALTH_WARNINGS, True))
 
     @property
     def heat_minutes(self) -> int:
@@ -1303,7 +1309,8 @@ class ComfortController:
             ir.async_delete_issue(self.hass, DOMAIN, f"hvac_slowdown_{self.entry.entry_id}_cool")
         for kind in kinds:
             issue = f"hvac_slowdown_{self.entry.entry_id}_{kind}"
-            found = self.learning.trend(kind, self.trend_drop)
+            # With health warnings off, any saved slowdown is dropped like one that went away.
+            found = self.learning.trend(kind, self.trend_drop) if self.health_warnings else None
             if found is None:
                 if self.trend.pop(kind, None) is not None:
                     ir.async_delete_issue(self.hass, DOMAIN, issue)
