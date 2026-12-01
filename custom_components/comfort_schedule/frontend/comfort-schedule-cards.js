@@ -897,6 +897,8 @@
     .rtrow .v { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--ha-font-size-m, 14px); white-space: nowrap; --mdc-icon-size: 18px; }
     .rtrow .v ha-icon { color: var(--tc); flex: none; }
     .rtrow .cmpx { text-align: right; font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); line-height: 1.3; white-space: normal; }
+    /* Arrow, percentage and "heating" on one centred line (the arrow's box would otherwise set the baseline). */
+    .rtrow .cmpl { display: flex; justify-content: flex-end; align-items: center; white-space: pre; }
     .rtrow .tot { display: grid; gap: 2px; justify-items: end; }
     .rtrow .tot .v { font-size: var(--ha-font-size-s, 13px); --mdc-icon-size: 15px; }
     .spark { display: flex; align-items: stretch; gap: 4px; height: 34px; min-width: 0; }
@@ -1883,7 +1885,7 @@
         // A percentage only means something with a real week before to compare with (tracked,
         // and not zero). Until then, show the 7-day total instead.
         change = c.complete !== false && c[`prev_${main}`] > 0
-          ? `<span class="cmpx">vs the 7 days before<br>${runtimeChange(c[main], c[`prev_${main}`])}${which}</span>`
+          ? `<span class="cmpx">vs the 7 days before<span class="cmpl">${runtimeChange(c[main], c[`prev_${main}`])}${which}</span></span>`
           : `<span class="cmpx">last 7 days<br>${fmtDur(c[main])}${which}</span>`;
       }
       const open = this._pop && this._pop.key === ".rtrow";
