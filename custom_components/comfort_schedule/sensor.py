@@ -7,10 +7,12 @@ from typing import Any
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import UnitOfTime
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import ComfortConfigEntry
+from .const import DOMAIN
 from .entity import ComfortEntity
 from .schedule import format_minutes
 
@@ -20,15 +22,20 @@ async def async_setup_entry(
     entry: ComfortConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    async_add_entities(
-        [
-            PeriodSensor(entry),
-            RunTimeSensor(entry),
-            RuntimeTodaySensor(entry, "heat"),
-            RuntimeTodaySensor(entry, "cool"),
-            FilterRuntimeSensor(entry),
-        ]
-    )
+    entities: list[SensorEntity] = [
+        PeriodSensor(entry),
+        RunTimeSensor(entry),
+        RuntimeTodaySensor(entry, "heat"),
+        FilterRuntimeSensor(entry),
+    ]
+    if entry.runtime_data.cooling_enabled:
+        entities.insert(3, RuntimeTodaySensor(entry, "cool"))
+    else:
+        # Cooling turned off in the options: don't leave the cooling sensor behind as unavailable.
+        registry = er.async_get(hass)
+        if stale := registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_cool_runtime_today"):
+            registry.async_remove(stale)
+    async_add_entities(entities)
 
 
 class PeriodSensor(ComfortEntity, SensorEntity):
@@ -55,12 +62,11 @@ class PeriodSensor(ComfortEntity, SensorEntity):
         c = self.controller
         info = c.period_info()
         nxt = c.next_change() if c.schedule_enabled else None
-        return {
+        attrs = {
             "scheduled_label": info["label"],
             "starts": format_minutes(info["start"]),
             "ends": format_minutes(info["end"]),
             "heat": info["heat"],
-            "cool": info["cool"],
             "mode": info["mode"] or "use current",
             "fan": info["fan"] or "use current",
             "hold_until": (
@@ -69,10 +75,13 @@ class PeriodSensor(ComfortEntity, SensorEntity):
             "next_change": dt_util.as_local(nxt[0]).isoformat() if nxt else None,
             "next_label": nxt[1].label if nxt else None,
             "next_heat": nxt[1].heat if nxt else None,
-            "next_cool": nxt[1].cool if nxt else None,
-            "next_mode": (nxt[1].mode or "use current") if nxt else None,
+            "next_mode": (c.effective_period_mode(nxt[1].mode) or "use current") if nxt else None,
             "next_fan": (nxt[1].fan or "use current") if nxt else None,
         }
+        if c.cooling_enabled:
+            attrs["cool"] = info["cool"]
+            attrs["next_cool"] = nxt[1].cool if nxt else None
+        return attrs
 
 
 class RunTimeSensor(ComfortEntity, SensorEntity):
