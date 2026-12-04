@@ -127,6 +127,22 @@
   let LABEL_COLORS = {};
   const PALETTE = ["#6A60D6", "#D08A2A", "#8C98A5", "#2E9E6B", "#3A8FB7", "#B2567A", "#C0663A", "#7A9A2E", "#D4537E", "#1D9E75"];
 
+  // The mode a "Use current" block runs in: the nearest earlier block (wrapping round the
+  // week) that sets one, or, if no block does, the thermostat's mode right now.
+  // Returns { mode, from } where from is that block, or null for the thermostat.
+  function inheritedMode(week, d, i, current) {
+    for (let k = 1; k <= 7; k++) {
+      const dd = (d - (k === 1 ? 0 : k - 1) + 7) % 7;
+      const day = week[dd] || [];
+      for (let j = (k === 1 ? i : day.length) - 1; j >= 0; j--)
+        if (day[j].mode) return { mode: day[j].mode, from: day[j] };
+    }
+    // Last, the selected day's later blocks (they come round again a week on).
+    const day = week[d] || [];
+    for (let j = day.length - 1; j >= i; j--) if (day[j].mode) return { mode: day[j].mode, from: day[j] };
+    return { mode: MODE_LABELS[current] ? current : "", from: null };
+  }
+
   // Details popup for one schedule block (schedule card and the thermostat's week strip).
   function blockInfoHtml(hass, week, d, i, fans) {
     const day = week[d], p = day[i];
@@ -2156,7 +2172,7 @@
     .temp .v { text-align: center; font-size: 26px; line-height: 1; font-variant-numeric: tabular-nums; color: var(--cs-text); }
     /* Set point the block's mode doesn't use: still editable, just quieter. */
     .temp.idle { opacity: .55; background: transparent; border-style: dashed; }
-    .temp .lab .hint { margin-left: auto; font-weight: normal; letter-spacing: 0; text-transform: none; color: var(--cs-muted); }
+    .temp .lab .hint { margin-left: auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-left: 6px;font-weight: normal; letter-spacing: 0; text-transform: none; color: var(--cs-muted); }
     .copyrow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     /* Per-label color: Auto (keyword default) or a palette swatch. */
     .colorrow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -2455,11 +2471,13 @@
                 p.fan ? `<ha-icon icon="${fanInfo(p.fan, a.fan_modes || []).icon}"></ha-icon>` : "",
               ].join("");
               // Both lines always; the block's width decides what shows (see .blk in SCHED_CSS).
-              // A block that switches to Heat or Cool shows just that side's set point.
-              // One that switches the system off just says so.
+              // A block in Heat or Cool shows just that side's set point; "Use current" blocks
+              // go by the mode they'll inherit. One that switches the system off says so
+              // (an inherited Off keeps the range: the block doesn't turn anything off).
+              const runs = p.mode || inheritedMode(week, d, i, this.stateObj.state).mode;
               const temps = p.mode === "off" ? "Off"
-                : !cooling || p.mode === "heat" ? `${fmtTemp(p.heat)}°`
-                : p.mode === "cool" ? `${fmtTemp(p.cool)}°`
+                : !cooling || runs === "heat" ? `${fmtTemp(p.heat)}°`
+                : runs === "cool" ? `${fmtTemp(p.cool)}°`
                 : `${fmtTemp(p.heat)}–${fmtTemp(p.cool)}°`;
               const text = `<span class="t">${temps}${icons}</span><span class="n">${esc(p.label)}</span>`;
               const extras = [
@@ -2512,9 +2530,14 @@
         v && !offered.includes(v) ? `<option value="${esc(v)}" selected>${esc(`${label || v} (not available)`)}</option>` : "";
       // A block that switches to Heat, Cool or Off leaves the other set point(s) in reserve:
       // still used if the mode is changed during the block, so dimmed rather than hidden.
-      const heatIdle = p.mode === "cool" || p.mode === "off";
-      const coolIdle = p.mode === "heat" || p.mode === "off";
-      const idleHint = (side) => (p.mode === "off" ? "If turned on" : `If set to ${side}`);
+      // A "Use current" block goes by the mode it inherits (an inherited Off dims nothing).
+      const inh = p.mode ? null : inheritedMode(week, d, i, this.stateObj.state);
+      const runs = p.mode || (inh.mode === "off" ? "" : inh.mode);
+      const heatIdle = runs === "cool" || runs === "off";
+      const coolIdle = runs === "heat" || runs === "off";
+      const idleHint = (side) => (runs === "off" ? "If turned on"
+        : inh ? (inh.from ? `${MODE_LABELS[runs]} from ${inh.from.label}` : `Mode now: ${MODE_LABELS[runs]}`)
+        : `If set to ${side}`);
 
       const editor = `<div class="editor">
         <div class="ehead">
