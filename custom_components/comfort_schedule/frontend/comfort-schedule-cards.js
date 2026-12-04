@@ -2154,6 +2154,9 @@
       font-size: 11px; font-weight: var(--ha-font-weight-medium, 500); letter-spacing: .09em; text-transform: uppercase; color: color-mix(in srgb, var(--tc) var(--cs-ink), var(--cs-text));
     }
     .temp .v { text-align: center; font-size: 26px; line-height: 1; font-variant-numeric: tabular-nums; color: var(--cs-text); }
+    /* Set point the block's mode doesn't use: still editable, just quieter. */
+    .temp.idle { opacity: .55; background: transparent; border-style: dashed; }
+    .temp .lab .hint { margin-left: auto; font-weight: normal; letter-spacing: 0; text-transform: none; color: var(--cs-muted); }
     .copyrow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     /* Per-label color: Auto (keyword default) or a palette swatch. */
     .colorrow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -2448,11 +2451,16 @@
               const color = labelColor(p.label);
               // Small icons for blocks that switch the mode or fan when they start.
               const icons = [
-                p.mode ? `<ha-icon icon="${MODE_ICONS[p.mode]}"></ha-icon>` : "",
+                p.mode && p.mode !== "off" ? `<ha-icon icon="${MODE_ICONS[p.mode]}"></ha-icon>` : "", // "Off" says it already
                 p.fan ? `<ha-icon icon="${fanInfo(p.fan, a.fan_modes || []).icon}"></ha-icon>` : "",
               ].join("");
               // Both lines always; the block's width decides what shows (see .blk in SCHED_CSS).
-              const temps = cooling ? `${fmtTemp(p.heat)}–${fmtTemp(p.cool)}°` : `${fmtTemp(p.heat)}°`;
+              // A block that switches to Heat or Cool shows just that side's set point.
+              // One that switches the system off just says so.
+              const temps = p.mode === "off" ? "Off"
+                : !cooling || p.mode === "heat" ? `${fmtTemp(p.heat)}°`
+                : p.mode === "cool" ? `${fmtTemp(p.cool)}°`
+                : `${fmtTemp(p.heat)}–${fmtTemp(p.cool)}°`;
               const text = `<span class="t">${temps}${icons}</span><span class="n">${esc(p.label)}</span>`;
               const extras = [
                 p.mode ? `mode ${MODE_LABELS[p.mode]}` : "",
@@ -2502,6 +2510,11 @@
       // instead of the select quietly reading "Use current".
       const unoffered = (v, offered, label) =>
         v && !offered.includes(v) ? `<option value="${esc(v)}" selected>${esc(`${label || v} (not available)`)}</option>` : "";
+      // A block that switches to Heat, Cool or Off leaves the other set point(s) in reserve:
+      // still used if the mode is changed during the block, so dimmed rather than hidden.
+      const heatIdle = p.mode === "cool" || p.mode === "off";
+      const coolIdle = p.mode === "heat" || p.mode === "off";
+      const idleHint = (side) => (p.mode === "off" ? "If turned on" : `If set to ${side}`);
 
       const editor = `<div class="editor">
         <div class="ehead">
@@ -2524,14 +2537,14 @@
             ${fanModes.map((f) => `<option value="${esc(f)}" ${p.fan === f ? "selected" : ""}>${esc(fanInfo(f, fanModes).label)}</option>`).join("")}
             ${unoffered(p.fan, fanModes, p.fan && fanInfo(p.fan, [...fanModes, p.fan]).label)}
           </select></label>
-          <div class="temp heat">
-            <div class="lab"><ha-icon icon="mdi:fire"></ha-icon>Heat to</div>
+          <div class="temp heat ${heatIdle ? "idle" : ""}">
+            <div class="lab"><ha-icon icon="mdi:fire"></ha-icon>Heat to${heatIdle ? `<span class="hint">${idleHint("Heat")}</span>` : ""}</div>
             <button class="sbtn" data-action="eh-dn" aria-label="Lower heat"><ha-icon icon="mdi:minus"></ha-icon></button>
             <span class="v">${fmtTemp(p.heat)}°</span>
             <button class="sbtn" data-action="eh-up" aria-label="Raise heat"><ha-icon icon="mdi:plus"></ha-icon></button>
           </div>
-          ${cooling ? `<div class="temp cool">
-            <div class="lab"><ha-icon icon="mdi:snowflake"></ha-icon>Cool to</div>
+          ${cooling ? `<div class="temp cool ${coolIdle ? "idle" : ""}">
+            <div class="lab"><ha-icon icon="mdi:snowflake"></ha-icon>Cool to${coolIdle ? `<span class="hint">${idleHint("Cool")}</span>` : ""}</div>
             <button class="sbtn" data-action="ec-dn" aria-label="Lower cool"><ha-icon icon="mdi:minus"></ha-icon></button>
             <span class="v">${fmtTemp(p.cool)}°</span>
             <button class="sbtn" data-action="ec-up" aria-label="Raise cool"><ha-icon icon="mdi:plus"></ha-icon></button>
