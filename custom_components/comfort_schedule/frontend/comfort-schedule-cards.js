@@ -405,9 +405,11 @@
 
     // Open (or, tapping the same thing again, close) a details popup anchored to `key`,
     // a selector for the tapped element. Works by tap, so it's usable on phones.
-    _togglePop(key, html) {
+    // `extra` is merged into the popup: `side` places it beside its anchor instead of under it
+    // (or, with no room beside it, under the `below` selector), `cls` adds a class to it.
+    _togglePop(key, html, extra = {}) {
       if (this._pop && this._pop.key === key) return this._closePop();
-      this._pop = { key, html, focus: true, ctx: this._popContext(this._st) };
+      this._pop = { key, html, focus: true, ctx: this._popContext(this._st), ...extra };
       // Keep the popup attached to its anchor if the card changes size while it's open.
       if (!this._popResize) {
         // Redraw after the resize settles (never inside the observer callback, which would
@@ -465,7 +467,7 @@
       const card = this.shadowRoot.querySelector("ha-card");
       if (!card || !this._pop) return;
       const pop = document.createElement("div");
-      pop.className = "pop";
+      pop.className = this._pop.cls ? `pop ${this._pop.cls}` : "pop";
       pop.setAttribute("role", "dialog");
       pop.style.visibility = "hidden";
       pop.innerHTML = this._pop.html;
@@ -485,8 +487,17 @@
         const a = anchor.getBoundingClientRect();
         const c = card.getBoundingClientRect();
         const w = pop.offsetWidth, h = pop.offsetHeight;
-        const left = Math.max(8, Math.min(c.width - w - 8, a.left + a.width / 2 - c.left - w / 2));
+        let left = Math.max(8, Math.min(c.width - w - 8, a.left + a.width / 2 - c.left - w / 2));
         let top = a.bottom - c.top + 6;
+        if (this._pop.side) {
+          // Beside the anchor (right if it fits, else left), so a chart marker stays visible.
+          // On a card too narrow for that, under `below` (the whole chart) if it fits there.
+          const right = a.right - c.left + 12, before = a.left - c.left - w - 12;
+          const under = this._pop.below && this.shadowRoot.querySelector(this._pop.below)?.getBoundingClientRect();
+          if (right + w <= c.width - 8) left = right;
+          else if (before >= 8) left = before;
+          else if (under && under.bottom - c.top + 6 + h <= c.height - 4) top = under.bottom - c.top + 6;
+        }
         if (top + h > c.height - 4 && a.top - c.top - h - 6 > 0) top = a.top - c.top - h - 6;
         pop.style.left = `${left}px`;
         pop.style.top = `${top}px`;
@@ -2836,6 +2847,19 @@
     svg text.bl { fill: var(--cs-text); font-size: 10px; }
     svg .probe { cursor: crosshair; outline: none; }
     svg .probe:focus-visible { stroke: var(--cs-accent); stroke-width: 2; }
+    /* Legend over the chart: the left-hand scale's lines on the left, the outdoor line (its own
+       scale) on the right, over the axis it's read on. */
+    .legend {
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; min-height: 16px; margin-bottom: -8px;
+      font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted);
+    }
+    .legend > span { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+    .legend > .r { margin-left: auto; }
+    .legend .k { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .legend svg { width: 18px; height: 8px; display: inline-block; flex: none; }
+    .legend i { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+    /* Details shown while a mouse points at the chart stay out of the pointer's way. */
+    .pop.peek { pointer-events: none; }
     /* The chart area keeps one height in every state (loading, empty, switching timeframes). */
     .chartbox { position: relative; min-height: 222px; }
     .chartbox svg { transition: opacity .2s; }
@@ -2859,6 +2883,32 @@
         e.preventDefault();
         this._probe(null, dir);
       });
+      // With a mouse, the details follow the pointer over the chart (at most once a frame) and
+      // a click keeps them there. A finger or pen moving over the chart is a scroll, so those
+      // still tap for details.
+      this.shadowRoot.addEventListener("pointermove", (e) => {
+        if (e.pointerType !== "mouse") return;
+        if (!e.target.classList?.contains("probe")) return this._endPeek();
+        if (this._pop && !this._pop.peek) return; // clicked: stays put until the next click
+        this._peekEvent = e;
+        if (!this._peekFrame) {
+          this._peekFrame = requestAnimationFrame(() => {
+            this._peekFrame = 0;
+            if (this._peekEvent) this._probe(this._peekEvent, 0, true);
+          });
+        }
+      });
+      this.addEventListener("pointerleave", (e) => {
+        if (e.pointerType === "mouse") this._endPeek();
+      });
+    }
+
+    // The mouse left the chart: drop the details it was showing (not ones a click opened).
+    _endPeek() {
+      cancelAnimationFrame(this._peekFrame);
+      this._peekFrame = 0;
+      this._peekEvent = null;
+      if (this._pop?.peek) this._closePop();
     }
 
     getCardSize() {
@@ -2870,7 +2920,7 @@
         appearanceSection("title"),
         section("chart", "Chart", "mdi:chart-line", [
           { name: "hours", selector: { number: { min: 1, max: 24, step: 1, mode: "slider", unit_of_measurement: "h" } } },
-          toggle("hide_outdoor"),
+          grid([toggle("hide_outdoor"), toggle("hide_legend")]),
         ]),
       ]);
     }
@@ -2912,6 +2962,8 @@
     disconnectedCallback() {
       super.disconnectedCallback();
       this._resizeObserver?.disconnect();
+      cancelAnimationFrame(this._peekFrame);
+      this._peekFrame = 0;
     }
 
     _maybeFetch() {
@@ -2972,8 +3024,8 @@
 
     // Tap the chart: what was happening at that moment. Tapping elsewhere on the chart moves
     // the marker; tapping outside it closes the details. Keyboard: Enter opens at the latest
-    // point, arrow keys step through time.
-    _probe(e, stepDir = 0) {
+    // point, arrow keys step through time. `peek`: a mouse pointing at the chart, without a click.
+    _probe(e, stepDir = 0, peek = false) {
       const g = this._geo, h = this._hist;
       if (!g || !h) return undefined;
       let t;
@@ -2988,16 +3040,21 @@
       } else {
         t = this._probeT ?? h.end; // keyboard "click"
       }
-      this._probeT = Math.max(h.start, Math.min(h.end, t));
+      t = Math.max(h.start, Math.min(h.end, t));
+      const open = this._pop && this._pop.key === ".pa";
+      if (peek && open && t === this._probeT) return undefined; // the mouse hasn't moved along the chart
+      this._probeT = t;
       const html = this._probeHtml(this._probeT);
-      if (this._pop && this._pop.key === ".pa") {
+      if (open) {
         this._pop.html = html;
+        // A click keeps details the mouse was showing.
+        if (!peek) Object.assign(this._pop, { peek: false, cls: "" });
         this._render();
       } else {
-        this._togglePop(".pa", html);
+        this._togglePop(".pa", html, { side: true, below: ".chartbox", peek, cls: peek ? "peek" : "" });
       }
       // The redraw replaced the chart; keep keyboard users on it so arrows keep working.
-      const keyboard = stepDir || !(e && (e.clientX || e.detail));
+      const keyboard = !peek && (stepDir || !(e && (e.clientX || e.detail)));
       if (keyboard) this._focusAfterPaint(".probe");
       return undefined;
     }
@@ -3115,6 +3172,7 @@
 
     _chart() {
       const h = this._hist;
+      this._drawn = null; // what the legend lists; set once something is drawn
       if (!h || !h.pts.length) return this._chartBox(`<div class="empty">${esc(this._histErr || "Loading history…")}</div>`);
       const hass = this._hass;
       // Card content width (host width minus ha-card's 16px padding on each side).
@@ -3137,11 +3195,13 @@
       const x = (t) => L + ((t - h.start) / (h.end - h.start)) * (W - L - R);
       const y = (v) => T + ((yMax - v) / (yMax - yMin)) * (H - T - B);
       let s = "";
+      const runs = new Set();
 
       // Runs (heating/cooling) as shaded bands.
       for (let k = 0; k < pts.length; k++) {
         const p = pts[k];
         if (p.action !== "heating" && (p.action !== "cooling" || !cooling)) continue;
+        runs.add(p.action);
         const t1 = k + 1 < pts.length ? pts[k + 1].t : h.end;
         const color = p.action === "heating" ? "var(--cs-heat)" : "var(--cs-cool)";
         s += `<rect x="${x(p.t)}" y="${T}" width="${Math.max(0, x(t1) - x(p.t))}" height="${H - T - B}" fill="${color}" fill-opacity=".12"/>`;
@@ -3204,6 +3264,7 @@
         s += `<path d="${d}" fill="none" stroke="var(--cs-text)" stroke-width="2" stroke-linejoin="round"/>`;
         s += `<circle cx="${x(h.end)}" cy="${y(last.temp)}" r="4" fill="var(--cs-text)"/>`;
       }
+      this._drawn = { indoor: tp.length > 0, heat: !!hp, cool: !!cp, heating: runs.has("heating"), cooling: runs.has("cooling"), outdoor: outdoor.length > 0 };
       // Tapped moment: a marker line (and a dot on the temperature line) with its details popup.
       this._geo = { W, x0: L, x1: W - R };
       const probing = this._pop && this._pop.key === ".pa" && this._probeT !== undefined;
@@ -3220,6 +3281,26 @@
       s += `<rect class="probe" x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B + 4 + BAND}" fill="transparent"
         data-action="probe" data-pop="1" tabindex="0" role="button" aria-label="Chart details. Enter shows the latest point; arrow keys move through time."/>`;
       return this._chartBox(`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Indoor temperature and set points">${s}</svg>`);
+    }
+
+    // What each line is, drawn the way the chart draws it, listing only what's on the chart now.
+    // Read after _chart(), which records what it drew.
+    _legend() {
+      if (this._config.hide_legend) return "";
+      const d = this._drawn || {};
+      const line = (stroke, width, dash = "", cap = "butt") =>
+        `<svg viewBox="0 0 18 8" aria-hidden="true"><path d="M1 4H17" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="${cap}"${dash ? ` stroke-dasharray="${dash}"` : ""}/></svg>`;
+      const run = (color) => `<i style="background:color-mix(in srgb, ${color} 30%, transparent)"></i>`;
+      const key = (swatch, label) => `<span class="k">${swatch}${label}</span>`;
+      const left = [
+        d.indoor && key(line("var(--cs-text)", 2), "Indoor"),
+        d.heat && key(line("var(--cs-heat)", 1.5, "4 4"), "Heat to"),
+        d.cool && key(line("var(--cs-cool)", 1.5, "4 4"), "Cool to"),
+        d.heating && key(run("var(--cs-heat)"), "Heating"),
+        d.cooling && key(run("var(--cs-cool)"), "Cooling"),
+      ].filter(Boolean).join("");
+      const right = d.outdoor ? `<span class="r">${key(line("var(--cs-muted)", 1.5, "1 3", "round"), "Outdoor (right scale)")}</span>` : "";
+      return `<div class="legend"><span class="l">${left}</span>${right}</div>`;
     }
 
     _render() {
@@ -3282,6 +3363,7 @@
         learning.heat_rate ? `heating moves the room about ${fmtTemp(learning.heat_rate)}${unit} an hour` : "",
         cooling && learning.cool_rate ? `cooling about ${fmtTemp(learning.cool_rate)}${unit} an hour` : "",
       ].filter(Boolean);
+      const chart = this._chart(); // before the legend, which lists what it drew
 
       this._paint(
         HEALTH_CSS,
@@ -3297,7 +3379,8 @@
             <div class="what">${esc(what)}</div>
             <div class="lim">${esc(limit)}</div>
           </div>
-          ${this._chart()}
+          ${this._legend()}
+          ${chart}
           ${health.problem && (health.advice || health.message) ? `<div class="detail">${esc(health.advice || health.message)}</div>` : ""}
           ${slow.map((w) => `<div class="detail slow"><ha-icon icon="mdi:speedometer-slow"></ha-icon><span>${esc(w)}</span></div>`).join("")}
           ${filterRow}
