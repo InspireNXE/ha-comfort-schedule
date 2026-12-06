@@ -34,6 +34,7 @@ Thermostat schedules in Home Assistant usually mean one automation per time chan
 - **Health warnings** when runs don't move the temperature, move it the wrong way, or get slower over the weeks. Plus a filter reminder.
 - **Runtime tracking** by day, week, month and year, with a cost estimate and weather-adjusted comparison.
 - **More than one thermostat** can follow the same schedule.
+- **Window contacts** turn the whole thermostat group off and resume the current plan after a configurable delay.
 - **Battery-friendly**: writes only when something changes.
 - **Four cards** with visual editors. No resources to add.
 
@@ -145,6 +146,9 @@ Add the integration once per thermostat, or put several thermostats on one sched
 | | Cold snap: when the forecast low reaches | none (off) | Needs a weather entity as the outdoor temperature. |
 | | Cold snap: keep heat within this of the warmest heat | 3°F / 1.5°C | |
 | | Suggest schedule changes | on | |
+| Open windows | Window contacts | none | Any open contact turns the main thermostat and all followers off. |
+| | Wait after all windows close | 5 min | 0–60 min in 30-second steps. |
+| | Unavailable contact behavior | closed | Set separately for each contact: closed, open, or last known state. |
 | More thermostats | Also set these thermostats | none | They get the same set points and mode. |
 | | Offset for each one | 0° | A second page after saving, e.g. -1° for an upstairs that runs warm. |
 
@@ -165,7 +169,7 @@ A device (e.g. "Living Room Comfort") with:
 | `binary_sensor.living_room_comfort_filter_change_due` | On when the filter is due. |
 | `button.living_room_comfort_filter_changed` | Press after changing the filter. |
 
-The climate entity exposes `cooling_enabled`, `virtual_off`, and `off_fallback_temperature` for dashboards and diagnostics. In heating-only mode its public schedule, period, hold, vacation, runtime, learning, health-rule, and cost attributes omit cooling data; the retained internal values return if cooling is enabled again.
+The climate entity exposes `cooling_enabled`, `virtual_off`, `off_fallback_temperature`, and a structured `window` status for dashboards and diagnostics. The window status includes its phase (`open` or `grace`), blocking and unavailable contacts, the grace duration, and the planned resume time. In heating-only mode its public schedule, period, hold, vacation, runtime, learning, health-rule, and cost attributes omit cooling data; the retained internal values return if cooling is enabled again.
 Retained schedule blocks set to Cool are treated as Off while cooling is disabled, and Heat/Cool blocks are treated as Heat. The stored modes are unchanged, so they return if cooling is enabled again.
 
 ### Actions
@@ -202,6 +206,7 @@ data:
 - **Mode and fan per block** (optional) apply when a block starts, not during a hold, vacation or Away.
 - **Holds** start from any manual change, including at the wall. They survive restarts.
 - **Presence.** Away starts once everyone has been gone for the delay, and ends the moment anyone is back. It carries over restarts. Turn the **Away mode** switch off to keep the schedule regardless, say with guests in the house, or from an automation as you head home.
+- **Open windows.** Any configured contact that is on turns the main thermostat and all followers off. The schedule, holds, vacation and Away keep advancing underneath; after every contact is closed and the grace period expires, the then-current plan is applied. Reopening a window cancels the countdown. Contacts that are unavailable can be treated as closed, open, or kept at their last known state. The guard and countdown survive restarts. Devices without native Off need Heat plus the configured Off fallback temperature.
 - **Early start** applies the next block's set points early, based on how fast the room has heated or cooled lately (at least 3 runs in 30 days, in similar weather if you have an outdoor sensor). With a weather entity as the outdoor temperature, "similar weather" is the hourly forecast's average until the block, so an evening about to turn cold starts sooner.
 - **Cold snap guard.** With a weather entity as the outdoor temperature and a cold snap temperature set, the hourly forecast is checked every 30 minutes. While the low in the next 24 hours is at or below it, each block's heat set point is kept within the cold snap setback (3°F by default) of the warmest heat set point of today and tomorrow: a 62°F night under a 70°F day becomes 67°F, so the house doesn't fall so far that the furnace can't catch up by morning. Holds, vacations and Away are left alone. The thermostat's `cold_snap` attribute shows the forecast low and whether it's on.
 - **More thermostats** get the same set points (plus their offset) and mode. Changes made on them directly are put back within 10 minutes. Health and runtime follow only the main thermostat.

@@ -52,6 +52,9 @@ CONF_TREND_DROP = "trend_drop"
 CONF_SUGGESTIONS = "suggestions"
 CONF_COLD_SNAP_BELOW = "cold_snap_below"
 CONF_COLD_SNAP_SETBACK = "cold_snap_setback"
+CONF_WINDOW_CONTACTS = "window_contact_entities"
+CONF_WINDOW_GRACE = "window_grace_seconds"
+CONF_WINDOW_UNAVAILABLE = "window_unavailable_behavior"
 
 DEFAULT_HOLD = "next_period"
 DEFAULT_HEAT_MINUTES = 45
@@ -74,6 +77,16 @@ DEFAULT_EARLY_START = 0
 DEFAULT_COLD_SNAP_SETBACK = {"°F": 3.0, "°C": 1.5}
 # Warn when runs get this much slower (percent) than they used to be (0 turns it off).
 DEFAULT_TREND_DROP = 25
+DEFAULT_WINDOW_GRACE = 300
+
+WINDOW_UNAVAILABLE_CLOSED = "closed"
+WINDOW_UNAVAILABLE_OPEN = "open"
+WINDOW_UNAVAILABLE_LAST = "last_known"
+WINDOW_UNAVAILABLE_CHOICES = [
+    WINDOW_UNAVAILABLE_CLOSED,
+    WINDOW_UNAVAILABLE_OPEN,
+    WINDOW_UNAVAILABLE_LAST,
+]
 
 HOLD_NEXT_PERIOD = "next_period"
 HOLD_INDEFINITE = "indefinite"

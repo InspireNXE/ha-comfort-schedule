@@ -70,6 +70,9 @@ from .const import (
     CONF_PRESENCE,
     CONF_SUGGESTIONS,
     CONF_TREND_DROP,
+    CONF_WINDOW_CONTACTS,
+    CONF_WINDOW_GRACE,
+    CONF_WINDOW_UNAVAILABLE,
     CONF_WRONG_WAY,
     DEFAULT_AWAY_DELAY,
     DEFAULT_CHANGEOVER_MARGIN,
@@ -82,10 +85,13 @@ from .const import (
     DEFAULT_HOLD,
     DEFAULT_MIN_PROGRESS,
     DEFAULT_TREND_DROP,
+    DEFAULT_WINDOW_GRACE,
     DEFAULT_WRONG_WAY,
     DOMAIN,
     DEGREE_DAY_BASE,
     SIMILAR_WEATHER,
+    WINDOW_UNAVAILABLE_CHOICES,
+    WINDOW_UNAVAILABLE_CLOSED,
 )
 from .schedule import default_week, guard, unit_defaults, week_to_json
 
@@ -94,6 +100,12 @@ HOLD_OPTIONS = [
     SelectOptionDict(value="120", label="2 hours"),
     SelectOptionDict(value="240", label="4 hours"),
     SelectOptionDict(value="indefinite", label="Until I resume the schedule"),
+]
+
+WINDOW_UNAVAILABLE_OPTIONS = [
+    SelectOptionDict(value="closed", label="Treat as closed"),
+    SelectOptionDict(value="open", label="Treat as open"),
+    SelectOptionDict(value="last_known", label="Keep the last known state"),
 ]
 
 
@@ -272,7 +284,7 @@ class ComfortScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 # Options are grouped into sections on the form but saved flat, so older entries keep working.
-SECTIONS = ("health", "heat_cool", "presence", "energy", "learning", "thermostats")
+SECTIONS = ("health", "heat_cool", "presence", "energy", "learning", "windows", "thermostats")
 
 COOLING_OPTIONS = {
     CONF_DEADBAND,
@@ -309,6 +321,10 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         if user_input is not None:
             data = flatten(user_input)
+            grace_minutes = float(data.get(CONF_WINDOW_GRACE, DEFAULT_WINDOW_GRACE / 60))
+            if not (0 <= grace_minutes <= 60) or abs(grace_minutes * 2 - round(grace_minutes * 2)) > 0.001:
+                errors[CONF_WINDOW_GRACE] = "window_grace_invalid"
+            data[CONF_WINDOW_GRACE] = int(round(grace_minutes * 60))
             cooling = bool(data.get(CONF_COOLING_ENABLED, True))
             was_cooling = bool(self.config_entry.options.get(CONF_COOLING_ENABLED, True))
             if not cooling or not was_cooling:
@@ -334,13 +350,21 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                 data.get(CONF_AWAY_HEAT) is None or (cooling and data.get(CONF_AWAY_COOL) is None)
             ):
                 errors["base"] = "away_setpoints"
-            elif data.get(CONF_FOLLOWERS):
+            elif data.get(CONF_WINDOW_CONTACTS) and not self._window_devices_supported(data):
+                errors["base"] = "window_off_required"
+            elif not errors and data.get(CONF_FOLLOWERS):
                 self._pending = data
                 return await self.async_step_offsets()
-            else:
+            elif not errors:
                 data.pop(CONF_FOLLOWER_OFFSETS, None)
+                if data.get(CONF_WINDOW_CONTACTS):
+                    self._pending = data
+                    return await self.async_step_window_contacts()
+                data.pop(CONF_WINDOW_UNAVAILABLE, None)
                 return self.async_create_entry(data=data)
         opts = flatten(user_input) if user_input is not None else dict(self.config_entry.options)
+        if user_input is None:
+            opts[CONF_WINDOW_GRACE] = float(opts.get(CONF_WINDOW_GRACE, DEFAULT_WINDOW_GRACE)) / 60
         unit = self.hass.config.units.temperature_unit
         low, high, *_ = unit_defaults(unit)
         celsius = unit == UnitOfTemperature.CELSIUS
@@ -348,6 +372,12 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
         cooling = bool(opts.get(CONF_COOLING_ENABLED, True))
         source_state = self.hass.states.get(source) if source else None
         native_off = _has_native_off(source_state)
+        contacts = list(opts.get(CONF_WINDOW_CONTACTS) or [])
+        controlled = [source, *(opts.get(CONF_FOLLOWERS) or [])]
+        needs_window_fallback = bool(
+            contacts
+            and any(not _has_native_off(self.hass.states.get(entity_id)) for entity_id in controlled if entity_id)
+        )
         source_low = _float(source_state.attributes.get(ATTR_MIN_TEMP), low) if source_state else low
         source_high = _float(source_state.attributes.get(ATTR_MAX_TEMP), high) if source_state else high
 
@@ -366,7 +396,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                 req(CONF_COOLING_ENABLED, True): BooleanSelector(),
                 **(
                     {opt(CONF_OFF_FALLBACK): _degrees(unit, source_low, source_high, 0.5)}
-                    if not native_off else {}
+                    if not native_off or needs_window_fallback else {}
                 ),
                 **({
                     req(CONF_DEADBAND, unit_defaults(unit)[4]): _degrees(unit, 0.5, 10, 0.5)
@@ -421,6 +451,16 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                         req(CONF_SUGGESTIONS, True): BooleanSelector(),
                     }
                 ),
+                vol.Required("windows"): group(
+                    {
+                        opt(CONF_WINDOW_CONTACTS): EntitySelector(
+                            EntitySelectorConfig(domain="binary_sensor", multiple=True)
+                        ),
+                        req(CONF_WINDOW_GRACE, DEFAULT_WINDOW_GRACE / 60): _number(
+                            0, 60, 0.5, "min"
+                        ),
+                    }
+                ),
                 vol.Required("thermostats"): group(
                     {
                         opt(CONF_FOLLOWERS): EntitySelector(
@@ -437,6 +477,21 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
         schema = vol.Schema(fields)
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
 
+    def _window_devices_supported(self, data: dict[str, Any]) -> bool:
+        """Every controlled thermostat can be made safe while a window is open."""
+        fallback = data.get(CONF_OFF_FALLBACK)
+        controlled = [self.config_entry.data.get(CONF_CLIMATE), *(data.get(CONF_FOLLOWERS) or [])]
+        for entity_id in controlled:
+            state = self.hass.states.get(entity_id) if entity_id else None
+            if state is None:
+                return False
+            modes = state.attributes.get(ATTR_HVAC_MODES) or []
+            if HVACMode.OFF in modes:
+                continue
+            if HVACMode.HEAT not in modes or fallback is None:
+                return False
+        return True
+
     def _comfort_entities(self) -> list[str]:
         """Every Comfort Schedule thermostat (this one included)."""
         registry = er.async_get(self.hass)
@@ -448,6 +503,9 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
         followers = list(data.get(CONF_FOLLOWERS) or [])
         if user_input is not None:
             data[CONF_FOLLOWER_OFFSETS] = {e: float(user_input.get(e, 0)) for e in followers if user_input.get(e)}
+            if data.get(CONF_WINDOW_CONTACTS):
+                return await self.async_step_window_contacts()
+            data.pop(CONF_WINDOW_UNAVAILABLE, None)
             return self.async_create_entry(data=data)
         saved = self.config_entry.options.get(CONF_FOLLOWER_OFFSETS) or {}
         unit = self.hass.config.units.temperature_unit
@@ -460,4 +518,47 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
             step_id="offsets",
             data_schema=schema,
             description_placeholders={"thermostats": ", ".join(f"{names[e]} ({e})" for e in followers)},
+        )
+
+    async def async_step_window_contacts(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose how each contact behaves while its state is unavailable."""
+        data = self._pending
+        contacts = list(data.get(CONF_WINDOW_CONTACTS) or [])
+        if user_input is not None:
+            data[CONF_WINDOW_UNAVAILABLE] = {
+                entity_id: str(user_input.get(entity_id, WINDOW_UNAVAILABLE_CLOSED))
+                for entity_id in contacts
+            }
+            return self.async_create_entry(data=data)
+        saved = self.config_entry.options.get(CONF_WINDOW_UNAVAILABLE) or {}
+        names = {
+            entity_id: (state.name if (state := self.hass.states.get(entity_id)) else entity_id)
+            for entity_id in contacts
+        }
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    entity_id,
+                    default=(
+                        saved.get(entity_id)
+                        if saved.get(entity_id) in WINDOW_UNAVAILABLE_CHOICES
+                        else WINDOW_UNAVAILABLE_CLOSED
+                    ),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=WINDOW_UNAVAILABLE_OPTIONS,
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+                for entity_id in contacts
+            }
+        )
+        return self.async_show_form(
+            step_id="window_contacts",
+            data_schema=schema,
+            description_placeholders={
+                "contacts": ", ".join(f"{names[e]} ({e})" for e in contacts)
+            },
         )

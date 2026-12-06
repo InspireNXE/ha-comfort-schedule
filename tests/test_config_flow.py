@@ -99,6 +99,7 @@ def _sections(**overrides: dict) -> dict:
         "presence": {"away_delay": 10},
         "energy": {"filter_hours": 300},
         "learning": {"early_start_max": 0, "suggestions": True},
+        "windows": {},
         "thermostats": {},
     }
     for key, value in overrides.items():
@@ -158,7 +159,7 @@ async def test_options_form_shows_saved_values(hass: HomeAssistant, thermostat: 
     assert result["type"] is FlowResultType.FORM
     fields = {str(k): v for k, v in result["data_schema"].schema.items()}
     assert "off_fallback_temperature" not in fields
-    for name in ("health", "heat_cool", "presence", "energy", "learning", "thermostats"):
+    for name in ("health", "heat_cool", "presence", "energy", "learning", "windows", "thermostats"):
         assert name in fields
     presence = {str(k): k for k in fields["presence"].schema.schema}
     assert presence["away_heat"].description == {"suggested_value": 62}
@@ -221,6 +222,7 @@ async def test_heat_only_options_hide_and_preserve_cooling(hass: HomeAssistant, 
             "presence": {"away_delay": 10},
             "energy": {"filter_hours": 300, "similar_weather": 10, "degree_day_base": 65},
             "learning": {"early_start_max": 0, "suggestions": True},
+            "windows": {},
             "thermostats": {},
         }
         result = await hass.config_entries.options.async_configure(result["flow_id"], form)
@@ -276,3 +278,122 @@ async def test_followers_cannot_be_comfort_thermostats(hass: HomeAssistant, ther
         await hass.config_entries.options.async_configure(
             result["flow_id"], _sections(thermostats={"follower_entities": [comfort.entity_id]})
         )
+
+
+@pytest.mark.parametrize(
+    ("minutes", "seconds"), [(0, 0), (0.5, 30), (5, 300), (60, 3600)]
+)
+async def test_window_options_store_seconds_and_failure_behavior(
+    hass: HomeAssistant, thermostat: str, minutes: float, seconds: int
+) -> None:
+    hass.states.async_set("binary_sensor.left_window", "off", {"friendly_name": "Left window"})
+    hass.states.async_set("binary_sensor.right_window", "off", {"friendly_name": "Right window"})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE},
+        options={"deadband": 3},
+    )
+    entry.add_to_hass(hass)
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            _sections(
+                windows={
+                    "window_contact_entities": [
+                        "binary_sensor.left_window",
+                        "binary_sensor.right_window",
+                    ],
+                    "window_grace_seconds": minutes,
+                }
+            ),
+        )
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == "window_contacts"
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                "binary_sensor.left_window": "last_known",
+                "binary_sensor.right_window": "open",
+            },
+        )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options["window_grace_seconds"] == seconds
+    assert entry.options["window_unavailable_behavior"] == {
+        "binary_sensor.left_window": "last_known",
+        "binary_sensor.right_window": "open",
+    }
+
+
+async def test_window_options_follow_offsets_and_require_off(
+    hass: HomeAssistant, thermostat: str
+) -> None:
+    hass.states.async_set("binary_sensor.window", "off")
+    hass.states.async_set(
+        "climate.upstairs",
+        "heat",
+        {"hvac_modes": ["off", "heat"], "temperature": 66, "min_temp": 45, "max_temp": 95},
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE},
+        options={"deadband": 3},
+    )
+    entry.add_to_hass(hass)
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            _sections(
+                windows={"window_contact_entities": ["binary_sensor.window"]},
+                thermostats={"follower_entities": ["climate.upstairs"]},
+            ),
+        )
+        assert result["step_id"] == "offsets"
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"climate.upstairs": -1}
+        )
+        assert result["step_id"] == "window_contacts"
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"binary_sensor.window": "closed"}
+        )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+    # A Heat-only device needs the existing fallback temperature for window suspension.
+    state = hass.states.get(SOURCE)
+    hass.states.async_set(SOURCE, state.state, {**state.attributes, "hvac_modes": ["heat"]})
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        form = _sections(
+            windows={"window_contact_entities": ["binary_sensor.window"]},
+            thermostats={},
+        )
+        result = await hass.config_entries.options.async_configure(result["flow_id"], form)
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "window_off_required"}
+
+
+@pytest.mark.parametrize("minutes", [-0.5, 0.25, 60.5])
+async def test_window_grace_rejects_range_and_half_minute_violations(
+    hass: HomeAssistant, thermostat: str, minutes: float
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE},
+        options={"deadband": 3},
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    form = _sections(windows={"window_grace_seconds": minutes})
+    if minutes < 0 or minutes > 60:
+        with pytest.raises(InvalidData):
+            await hass.config_entries.options.async_configure(result["flow_id"], form)
+        return
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], form,
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"window_grace_seconds": "window_grace_invalid"}

@@ -205,6 +205,210 @@ async def test_presence(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     assert hass.states.get(climate).attributes["status"] == "away"
 
 
+async def test_window_contacts_pause_group_and_resume_after_grace(
+    hass: HomeAssistant, thermostat: str
+) -> None:
+    left = "binary_sensor.left_window"
+    right = "binary_sensor.right_window"
+    hass.states.async_set(left, "off", {"friendly_name": "Left window"})
+    hass.states.async_set(right, "off", {"friendly_name": "Right window"})
+    hass.states.async_set(
+        "climate.upstairs",
+        "heat",
+        {
+            "hvac_modes": ["off", "heat"],
+            "temperature": 67,
+            "min_temp": 45,
+            "max_temp": 95,
+        },
+    )
+    async_mock_service(hass, "climate", "set_temperature")
+    async_mock_service(hass, "climate", "set_hvac_mode")
+    window_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Window Comfort",
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE, "initial_schedule": WEEK},
+        options={
+            "deadband": 3,
+            "window_contact_entities": [left, right],
+            "window_grace_seconds": 30,
+            "window_unavailable_behavior": {left: "closed", right: "closed"},
+            "follower_entities": ["climate.upstairs"],
+        },
+    )
+    window_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(window_entry.entry_id)
+    await hass.async_block_till_done()
+    controller = window_entry.runtime_data
+    climate = _entity(hass, window_entry, "climate")
+
+    hass.states.async_set(left, "on")
+    await hass.async_block_till_done()
+    state = hass.states.get(climate)
+    assert state.state == "off"
+    assert state.attributes["status"] == "window"
+    assert state.attributes["window"]["phase"] == "open"
+    assert {
+        write["entity_id"]
+        for write in controller.write_log
+        if write.get("hvac_mode") == "off"
+    } == {SOURCE, "climate.upstairs"}
+
+    # A direct command to the raw thermostat is rejected and must not create a hold.
+    source_state = hass.states.get(SOURCE)
+    hass.states.async_set(SOURCE, "cool", dict(source_state.attributes))
+    follower_state = hass.states.get("climate.upstairs")
+    hass.states.async_set("climate.upstairs", "heat", {**follower_state.attributes, "temperature": 72})
+    await hass.async_block_till_done()
+    assert controller.hold is None
+    assert any(
+        write["entity_id"] == "climate.upstairs" and write.get("hvac_mode") == "off"
+        for write in controller.write_log
+    )
+
+    # One closed contact does not help while another contact is still open.
+    hass.states.async_set(right, "on")
+    hass.states.async_set(left, "off")
+    await hass.async_block_till_done()
+    assert controller.window_info()["phase"] == "open"
+
+    hass.states.async_set(right, "off")
+    await hass.async_block_till_done()
+    info = controller.window_info()
+    assert info["phase"] == "grace" and info["resume_at"] is not None
+    assert controller.desired()[:2] == (68, 74)
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await hass.async_block_till_done()
+    state = hass.states.get(climate)
+    assert state.attributes["status"] == "schedule"
+    assert state.attributes["window"]["active"] is False
+
+
+async def test_window_unavailable_policy_and_zero_grace(
+    hass: HomeAssistant, thermostat: str
+) -> None:
+    contact = "binary_sensor.window"
+    hass.states.async_set(contact, "off")
+    async_mock_service(hass, "climate", "set_temperature")
+    async_mock_service(hass, "climate", "set_hvac_mode")
+    window_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Window Comfort",
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE, "initial_schedule": WEEK},
+        options={
+            "deadband": 3,
+            "window_contact_entities": [contact],
+            "window_grace_seconds": 0,
+            "window_unavailable_behavior": {contact: "last_known"},
+        },
+    )
+    window_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(window_entry.entry_id)
+    await hass.async_block_till_done()
+    controller = window_entry.runtime_data
+
+    hass.states.async_set(contact, "on")
+    await hass.async_block_till_done()
+    hass.states.async_set(contact, "unavailable")
+    await hass.async_block_till_done()
+    assert controller.window_info()["phase"] == "open"
+
+    # An explicit close updates last-known and zero grace releases immediately.
+    hass.states.async_set(contact, "off")
+    await hass.async_block_till_done()
+    assert controller.window_info()["active"] is False
+
+
+async def test_window_uses_off_fallback_without_native_off(hass: HomeAssistant) -> None:
+    contact = "binary_sensor.window"
+    hass.states.async_set(contact, "on")
+    hass.states.async_set(
+        SOURCE,
+        "heat",
+        {
+            "friendly_name": "Heat-only thermostat",
+            "hvac_modes": ["heat"],
+            "hvac_action": "idle",
+            "current_temperature": 69,
+            "temperature": 66,
+            "min_temp": 45,
+            "max_temp": 95,
+        },
+    )
+    async_mock_service(hass, "climate", "set_temperature")
+    async_mock_service(hass, "climate", "set_hvac_mode")
+    window_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Fallback Window Comfort",
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE, "initial_schedule": WEEK},
+        options={
+            "cooling_enabled": False,
+            "off_fallback_temperature": 45,
+            "window_contact_entities": [contact],
+            "window_grace_seconds": 0,
+        },
+    )
+    window_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(window_entry.entry_id)
+    await hass.async_block_till_done()
+    controller = window_entry.runtime_data
+    climate = _entity(hass, window_entry, "climate")
+    state = hass.states.get(climate)
+    assert state.state == "off"
+    assert state.attributes["virtual_off"] is False
+    assert any(write.get("temperature") == 45 for write in controller.write_log)
+
+    hass.states.async_set(contact, "off")
+    await hass.async_block_till_done()
+    assert controller.window_info()["active"] is False
+    assert controller.virtual_off is False
+
+
+async def test_window_guard_and_grace_survive_reload(
+    hass: HomeAssistant, thermostat: str
+) -> None:
+    contact = "binary_sensor.window"
+    hass.states.async_set(contact, "on")
+    async_mock_service(hass, "climate", "set_temperature")
+    async_mock_service(hass, "climate", "set_hvac_mode")
+    window_entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Persistent Window Comfort",
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE, "initial_schedule": WEEK},
+        options={
+            "deadband": 3,
+            "window_contact_entities": [contact],
+            "window_grace_seconds": 30,
+        },
+    )
+    window_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(window_entry.entry_id)
+    await hass.async_block_till_done()
+    assert window_entry.runtime_data.window_info()["phase"] == "open"
+
+    await hass.config_entries.async_reload(window_entry.entry_id)
+    await hass.async_block_till_done()
+    assert window_entry.runtime_data.window_info()["phase"] == "open"
+
+    hass.states.async_set(contact, "off")
+    await hass.async_block_till_done()
+    resume_at = window_entry.runtime_data.window_info()["resume_at"]
+    assert resume_at is not None
+    await hass.config_entries.async_reload(window_entry.entry_id)
+    await hass.async_block_till_done()
+    info = window_entry.runtime_data.window_info()
+    assert info["phase"] == "grace" and info["resume_at"] == resume_at
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await hass.async_block_till_done()
+    assert window_entry.runtime_data.window_info()["active"] is False
+
+
 async def test_filter_button(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     controller = entry.runtime_data
     controller.filter_offset = -301 * 3600  # pretend 301 hours have run

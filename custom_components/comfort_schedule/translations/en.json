@@ -138,6 +138,18 @@
               "suggestions": "Suggestions show on the schedule card; nothing changes until you apply one."
             }
           },
+          "windows": {
+            "name": "Open windows",
+            "description": "Turn this whole thermostat group off while a window is open.",
+            "data": {
+              "window_contact_entities": "Window contacts",
+              "window_grace_seconds": "Wait after all windows close"
+            },
+            "data_description": {
+              "window_contact_entities": "Any contact on pauses the main thermostat and every follower.",
+              "window_grace_seconds": "From 0 to 60 minutes in 30-second steps. The current plan is applied after this delay."
+            }
+          },
           "thermostats": {
             "name": "More thermostats",
             "description": "Run other thermostats on this schedule.",
@@ -157,11 +169,17 @@
       "offsets": {
         "title": "Offsets for the other thermostats",
         "description": "Degrees added to both set points for each of: {thermostats}. Use -1 for a room that runs warm, or 0 to keep the same set points."
+      },
+      "window_contacts": {
+        "title": "Window contact failures",
+        "description": "Choose what to assume when each contact is unavailable: {contacts}."
       }
     },
     "error": {
       "away_setpoints": "Set the required away temperature set points to use presence.",
-      "fallback_out_of_range": "The Off fallback must be within the thermostat's temperature range."
+      "fallback_out_of_range": "The Off fallback must be within the thermostat's temperature range.",
+      "window_grace_invalid": "The window delay must be from 0 to 60 minutes in 30-second steps.",
+      "window_off_required": "Every controlled thermostat needs an Off mode, or Heat plus an Off fallback temperature, before window contacts can be used."
     }
   },
   "issues": {

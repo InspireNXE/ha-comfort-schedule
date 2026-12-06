@@ -51,6 +51,8 @@ class PeriodSensor(ComfortEntity, SensorEntity):
     def native_value(self) -> str:
         c = self.controller
         status = c.status()
+        if status == "window":
+            return "Window open" if c.window_info()["phase"] == "open" else "Window grace"
         if status in ("paused", "hold", "vacation", "away"):
             return status.capitalize()
         if status == "early" and (early := c.early_info()):

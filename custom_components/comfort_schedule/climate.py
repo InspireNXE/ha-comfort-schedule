@@ -130,6 +130,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
             "schedule", "period", "next_period", "hold", "health", "health_rules", "source_entity",
             "runtime", "label_colors", "vacation", "suggestions", "learning", "costs", "filter",
             "early_start", "followers", "outdoor_entity",
+            "window",
         }
     )
 
@@ -281,6 +282,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
             "label_colors": c.label_colors,
             # hold, vacation, paused, away, early or schedule
             "status": c.status(),
+            "window": c.window_info(),
             "vacation": self._vacation_dict(),
             "away": c.away,
             "presence": bool(c.away_setpoints),

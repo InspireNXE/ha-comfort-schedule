@@ -81,6 +81,9 @@ from .const import (
     CONF_PRESENCE,
     CONF_SUGGESTIONS,
     CONF_TREND_DROP,
+    CONF_WINDOW_CONTACTS,
+    CONF_WINDOW_GRACE,
+    CONF_WINDOW_UNAVAILABLE,
     CONF_WRONG_WAY,
     DEFAULT_AWAY_DELAY,
     DEFAULT_CHANGEOVER_MARGIN,
@@ -93,6 +96,7 @@ from .const import (
     DEFAULT_HOLD,
     DEFAULT_MIN_PROGRESS,
     DEFAULT_TREND_DROP,
+    DEFAULT_WINDOW_GRACE,
     DEFAULT_WRONG_WAY,
     DEGREE_DAY_BASE,
     SIMILAR_WEATHER,
@@ -104,6 +108,9 @@ from .const import (
     STORAGE_VERSION,
     WRITE_COOLDOWN,
     WRITE_GRACE,
+    WINDOW_UNAVAILABLE_CLOSED,
+    WINDOW_UNAVAILABLE_LAST,
+    WINDOW_UNAVAILABLE_OPEN,
 )
 from . import forecast as fc
 from .health import HealthMonitor
@@ -237,6 +244,15 @@ class ComfortController:
         # Followers: what we last sent each one, and how many times in a row.
         self._follower_sent: dict[str, tuple[dict[str, Any], int]] = {}
         self._away_unsub: CALLBACK_TYPE | None = None
+        # An open-window guard is an overlay: its physical Off state does not alter
+        # the schedule, hold, vacation, Away, or the user's logical HVAC mode.
+        self._window_active = False
+        self._window_resume_at: datetime | None = None
+        self._window_last_known: dict[str, bool] = {}
+        self._window_restore_modes: dict[str, str] = {}
+        self._window_restore_setpoints: tuple[float, float] | None = None
+        self._window_restore_fan: str | None = None
+        self._window_resuming = False
         # One delayed save at a time: asking again would keep pushing the write back.
         self._runtime_pending = False
         self._learn_pending = False
@@ -368,6 +384,23 @@ class ComfortController:
     def presence_entities(self) -> list[str]:
         return list(self._opt(CONF_PRESENCE, None) or [])
 
+    @property
+    def window_contacts(self) -> list[str]:
+        return list(self._opt(CONF_WINDOW_CONTACTS, None) or [])
+
+    @property
+    def window_grace_seconds(self) -> int:
+        return max(0, min(3600, int(self._opt(CONF_WINDOW_GRACE, DEFAULT_WINDOW_GRACE))))
+
+    def window_unavailable_behavior(self, entity_id: str) -> str:
+        configured = self._opt(CONF_WINDOW_UNAVAILABLE, None) or {}
+        value = configured.get(entity_id) if isinstance(configured, dict) else None
+        return value if value in (
+            WINDOW_UNAVAILABLE_CLOSED,
+            WINDOW_UNAVAILABLE_OPEN,
+            WINDOW_UNAVAILABLE_LAST,
+        ) else WINDOW_UNAVAILABLE_CLOSED
+
     def _opt_float(self, key: str) -> float | None:
         return _as_float(self._opt(key, None))
 
@@ -483,6 +516,8 @@ class ComfortController:
 
     def proxy_mode(self) -> str | None:
         """The mode to show: Heat/Cool while we're switching between Heat and Cool ourselves."""
+        if self._window_active:
+            return HVACMode.OFF
         if self.virtual_off:
             return HVACMode.OFF
         state = self.source_state()
@@ -577,6 +612,29 @@ class ComfortController:
         self._was_away = bool(data.get("away", False))
         self.away_enabled = bool(data.get("away_enabled", True))
         self._saved_left_at = dt_util.parse_datetime(data["left_at"]) if data.get("left_at") else None
+        window = data.get("window") or {}
+        if isinstance(window, dict):
+            self._window_active = bool(window.get("active", False))
+            resume_at = window.get("resume_at")
+            self._window_resume_at = dt_util.parse_datetime(resume_at) if resume_at else None
+            known = window.get("last_known") or {}
+            if isinstance(known, dict):
+                self._window_last_known = {
+                    str(entity_id): bool(value) for entity_id, value in known.items()
+                }
+            modes = window.get("restore_modes") or {}
+            if isinstance(modes, dict):
+                self._window_restore_modes = {
+                    str(entity_id): str(mode) for entity_id, mode in modes.items() if mode
+                }
+            setpoints = window.get("restore_setpoints")
+            if isinstance(setpoints, list) and len(setpoints) == 2:
+                try:
+                    self._window_restore_setpoints = _check_numbers(*setpoints)
+                except (TypeError, ValueError):
+                    pass
+            fan = window.get("restore_fan")
+            self._window_restore_fan = str(fan) if fan else None
 
         if changed or not data.get("schedule"):
             self._save()
@@ -620,6 +678,16 @@ class ComfortController:
             self._unsubs.append(
                 async_track_state_change_event(self.hass, self.presence_entities, self._presence_changed)
             )
+        if self.window_contacts:
+            self._unsubs.append(
+                async_track_state_change_event(self.hass, self.window_contacts, self._window_changed)
+            )
+            if self.followers:
+                self._unsubs.append(
+                    async_track_state_change_event(
+                        self.hass, self.followers, self._window_follower_changed
+                    )
+                )
         self._update_presence(starting=True)
         self._check_trend()
         self._check_filter()
@@ -646,6 +714,7 @@ class ComfortController:
         # Remember which block is running; its mode/fan were applied when it started (or
         # someone has changed them since), so a restart mustn't re-apply them.
         self._period_key = self.active()[:2]
+        self._update_window_guard(starting=True)
         self._reschedule()
         self._request_write()
 
@@ -671,6 +740,13 @@ class ComfortController:
     def _save(self) -> None:
         self._store.async_delay_save(self._data_to_save, 1)
 
+    def _save_window(self) -> None:
+        """Persist safety state now as well as through the normal coalesced save."""
+        self._save()
+        self.hass.async_create_task(
+            self._store.async_save(self._data_to_save()), f"{DOMAIN} save window state"
+        )
+
     @callback
     def _data_to_save(self) -> dict[str, Any]:
         return {
@@ -689,6 +765,14 @@ class ComfortController:
             "away": self.away,
             "away_enabled": self.away_enabled,
             "left_at": self._left_at.isoformat() if self._left_at else None,
+            "window": {
+                "active": self._window_active,
+                "resume_at": self._window_resume_at.isoformat() if self._window_resume_at else None,
+                "last_known": self._window_last_known,
+                "restore_modes": self._window_restore_modes,
+                "restore_setpoints": list(self._window_restore_setpoints) if self._window_restore_setpoints else None,
+                "restore_fan": self._window_restore_fan,
+            },
         }
 
     def vacation_dict(self) -> dict[str, Any] | None:
@@ -865,6 +949,8 @@ class ComfortController:
 
     def status(self) -> str:
         """What's in charge right now: hold, vacation, paused, away, early or schedule."""
+        if self._window_active:
+            return "window"
         if (desired := self.desired()) is None:
             return "paused"
         return desired[2]
@@ -1279,6 +1365,254 @@ class ComfortController:
             self._left_at = None
             self._save()  # back before the delay ran out: don't count down from then after a reload
 
+    # ------------------------------------------------------------------ open windows
+
+    def _window_states(self, *, update_known: bool = False) -> tuple[list[str], list[str]]:
+        """Return contacts that effectively block HVAC, and unavailable contacts."""
+        blocking: list[str] = []
+        unavailable: list[str] = []
+        changed = False
+        for entity_id in self.window_contacts:
+            state = self.hass.states.get(entity_id)
+            if state is not None and state.state in ("on", "off"):
+                is_open = state.state == "on"
+                if update_known and self._window_last_known.get(entity_id) != is_open:
+                    self._window_last_known[entity_id] = is_open
+                    changed = True
+            else:
+                unavailable.append(entity_id)
+                behavior = self.window_unavailable_behavior(entity_id)
+                is_open = behavior == WINDOW_UNAVAILABLE_OPEN or (
+                    behavior == WINDOW_UNAVAILABLE_LAST
+                    and self._window_last_known.get(entity_id, False)
+                )
+            if is_open:
+                blocking.append(entity_id)
+        if update_known:
+            current = set(self.window_contacts)
+            stale = set(self._window_last_known) - current
+            if stale:
+                for entity_id in stale:
+                    self._window_last_known.pop(entity_id, None)
+                changed = True
+            if changed:
+                self._save_window()
+        return blocking, unavailable
+
+    def window_info(self) -> dict[str, Any]:
+        blocking, unavailable = self._window_states()
+        return {
+            "active": self._window_active,
+            "phase": (
+                "open" if self._window_active and blocking
+                else "grace" if self._window_active
+                else None
+            ),
+            "contacts": self.window_contacts,
+            "blocking": blocking,
+            "unavailable": unavailable,
+            "grace_seconds": self.window_grace_seconds,
+            "resume_at": self._window_resume_at.isoformat() if self._window_resume_at else None,
+        }
+
+    @callback
+    def _window_changed(self, _event: Event[EventStateChangedData]) -> None:
+        self._update_window_guard()
+
+    @callback
+    def _window_follower_changed(self, event: Event[EventStateChangedData]) -> None:
+        if not self._window_active:
+            return
+        entity_id = event.data.get("entity_id")
+        if entity_id:
+            self.hass.async_create_task(
+                self._async_window_off_device(entity_id),
+                f"{DOMAIN} keep follower window suspended",
+            )
+
+    @callback
+    def _update_window_guard(self, *, starting: bool = False) -> None:
+        """Engage, prolong, or release the physical Off overlay."""
+        blocking, _unavailable = self._window_states(update_known=True)
+        if not self.window_contacts:
+            if self._window_active:
+                self.hass.async_create_task(
+                    self._async_resume_window(), f"{DOMAIN} remove window guard"
+                )
+            return
+        if blocking:
+            if not self._window_active:
+                state = self.source_state()
+                self._window_restore_modes = {
+                    self.source: self.proxy_mode() or (state.state if state else HVACMode.OFF)
+                }
+                for entity_id in self.followers:
+                    if follower := self.hass.states.get(entity_id):
+                        self._window_restore_modes[entity_id] = follower.state
+                self._window_restore_setpoints = self._thermostat_setpoints()
+                self._window_restore_fan = (
+                    str(state.attributes.get(ATTR_FAN_MODE))
+                    if state and state.attributes.get(ATTR_FAN_MODE)
+                    else None
+                )
+                self._window_active = True
+                _LOGGER.info("%s: window open, suspending HVAC", self.entry.title)
+            self._window_resume_at = None
+            self._save_window()
+            self._reschedule()
+            self.hass.async_create_task(
+                self._async_enforce_window_off(), f"{DOMAIN} suspend for window"
+            )
+            self.async_notify_listeners()
+            return
+
+        if not self._window_active:
+            return
+        now = dt_util.utcnow()
+        if self._window_resume_at is None:
+            if self.window_grace_seconds <= 0:
+                self.hass.async_create_task(
+                    self._async_resume_window(), f"{DOMAIN} resume after window"
+                )
+                return
+            self._window_resume_at = now + timedelta(seconds=self.window_grace_seconds)
+            _LOGGER.info(
+                "%s: all windows closed, waiting %s seconds",
+                self.entry.title,
+                self.window_grace_seconds,
+            )
+            self._save_window()
+            self._reschedule()
+            self._request_write()
+            self.async_notify_listeners()
+            return
+        if self._window_resume_at <= now:
+            self.hass.async_create_task(
+                self._async_resume_window(), f"{DOMAIN} resume after window"
+            )
+        elif starting:
+            self._reschedule()
+
+    async def _async_window_off_device(self, entity_id: str) -> None:
+        """Apply native Off or the configured low Heat fallback to one thermostat."""
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in UNAVAILABLE:
+            return
+        modes = state.attributes.get(ATTR_HVAC_MODES) or []
+        try:
+            if HVACMode.OFF in modes:
+                if state.state != HVACMode.OFF:
+                    if entity_id == self.source:
+                        self._mode_target = HVACMode.OFF
+                        self._mode_write = dt_util.utcnow()
+                    self._log_write(entity_id, {ATTR_HVAC_MODE: HVACMode.OFF})
+                    await self.hass.services.async_call(
+                        CLIMATE_DOMAIN,
+                        SERVICE_SET_HVAC_MODE,
+                        {ATTR_ENTITY_ID: entity_id, ATTR_HVAC_MODE: HVACMode.OFF},
+                        blocking=True,
+                    )
+                return
+            fallback = self.off_fallback_temperature
+            if fallback is None or HVACMode.HEAT not in modes:
+                _LOGGER.warning("Cannot suspend %s for an open window", entity_id)
+                return
+            low = _as_float(state.attributes.get(ATTR_MIN_TEMP))
+            high = _as_float(state.attributes.get(ATTR_MAX_TEMP))
+            target = fallback + (self.follower_offset(entity_id) if entity_id != self.source else 0)
+            if low is not None:
+                target = max(low, target)
+            if high is not None:
+                target = min(high, target)
+            if state.state != HVACMode.HEAT:
+                if entity_id == self.source:
+                    self._mode_target = HVACMode.HEAT
+                    self._mode_write = dt_util.utcnow()
+                self._log_write(entity_id, {ATTR_HVAC_MODE: HVACMode.HEAT})
+                await self.hass.services.async_call(
+                    CLIMATE_DOMAIN,
+                    SERVICE_SET_HVAC_MODE,
+                    {ATTR_ENTITY_ID: entity_id, ATTR_HVAC_MODE: HVACMode.HEAT},
+                    blocking=True,
+                )
+            if not _same(state.attributes.get(ATTR_TEMPERATURE), target):
+                data = {ATTR_TEMPERATURE: round(target, 1)}
+                self._log_write(entity_id, data)
+                await self.hass.services.async_call(
+                    CLIMATE_DOMAIN,
+                    SERVICE_SET_TEMPERATURE,
+                    {ATTR_ENTITY_ID: entity_id, **data},
+                    blocking=True,
+                )
+        except HomeAssistantError as err:
+            _LOGGER.warning("Could not suspend %s for an open window: %s", entity_id, err)
+
+    async def _async_enforce_window_off(self) -> None:
+        for entity_id in [self.source, *self.followers]:
+            await self._async_window_off_device(entity_id)
+
+    async def _async_resume_window(self) -> None:
+        """Release the guard and apply the plan that is current now."""
+        if self._window_resuming or not self._window_active:
+            return
+        blocking, _unavailable = self._window_states(update_known=True)
+        if blocking:
+            self._window_resume_at = None
+            self._save_window()
+            self._reschedule()
+            return
+        self._window_resuming = True
+        modes = dict(self._window_restore_modes)
+        setpoints = self._window_restore_setpoints
+        fan = self._window_restore_fan
+        self._window_active = False
+        self._window_resume_at = None
+        _LOGGER.info("%s: window grace period over, resuming HVAC", self.entry.title)
+        self._save_window()
+        self._reschedule()
+        try:
+            mode = modes.get(self.source)
+            if mode:
+                try:
+                    await self.async_set_mode(mode)
+                except (HomeAssistantError, ValueError) as err:
+                    _LOGGER.warning("Could not restore %s after window closed: %s", self.source, err)
+            for entity_id in self.followers:
+                follower_mode = modes.get(entity_id)
+                state = self.hass.states.get(entity_id)
+                if (
+                    follower_mode
+                    and state is not None
+                    and follower_mode in (state.attributes.get(ATTR_HVAC_MODES) or [])
+                    and state.state != follower_mode
+                ):
+                    try:
+                        self._log_write(entity_id, {ATTR_HVAC_MODE: follower_mode})
+                        await self.hass.services.async_call(
+                            CLIMATE_DOMAIN,
+                            SERVICE_SET_HVAC_MODE,
+                            {ATTR_ENTITY_ID: entity_id, ATTR_HVAC_MODE: follower_mode},
+                            blocking=True,
+                        )
+                    except HomeAssistantError as err:
+                        _LOGGER.warning("Could not restore %s after window closed: %s", entity_id, err)
+            if fan:
+                await self.async_set_fan(fan)
+            if self.desired() is None and setpoints is not None:
+                await self._async_write_once(*setpoints)
+                await self._async_write_followers(*setpoints)
+            else:
+                self._apply()
+        finally:
+            self._window_restore_modes = {}
+            self._window_restore_setpoints = None
+            self._window_restore_fan = None
+            self._window_resuming = False
+            self._save_window()
+            self.async_notify_listeners()
+            if self._window_states()[0]:
+                self._update_window_guard()
+
     # ------------------------------------------------------------------ learning
 
     @callback
@@ -1408,6 +1742,25 @@ class ComfortController:
         """Mode chosen on our thermostat entity."""
         if not self.cooling_enabled and mode in (HVACMode.COOL, HVACMode.HEAT_COOL):
             raise HomeAssistantError("Cooling is disabled for this Comfort Schedule")
+        if self._window_active:
+            if mode == HVACMode.OFF:
+                self.emulating = False
+                self.virtual_off = not self.native_off()
+            else:
+                self.virtual_off = False
+                self.emulating = mode == HVACMode.HEAT_COOL and not self.uses_native_heat_cool()
+                self.note_mode(mode)
+            self._window_restore_modes[self.source] = mode
+            for entity_id in self.followers:
+                state = self.hass.states.get(entity_id)
+                if state is not None and mode in (state.attributes.get(ATTR_HVAC_MODES) or []):
+                    self._window_restore_modes[entity_id] = mode
+            self._save_window()
+            self.hass.async_create_task(
+                self._async_enforce_window_off(), f"{DOMAIN} keep window suspended"
+            )
+            self.async_notify_listeners()
+            return
         if mode == HVACMode.OFF:
             self.emulating = False
             if self.native_off():
@@ -1662,6 +2015,8 @@ class ComfortController:
         if self.vacation is not None:
             now = dt_util.utcnow()
             candidates.extend(t for t in (self.vacation["start"], self.vacation["end"]) if t > now)
+        if self._window_active and self._window_resume_at is not None:
+            candidates.append(self._window_resume_at)
         if candidates:
             self._timer_unsub = async_track_point_in_time(
                 self.hass, self._on_timer, min(candidates)
@@ -1670,6 +2025,14 @@ class ComfortController:
     @callback
     def _on_timer(self, _now: datetime) -> None:
         self._timer_unsub = None
+        if (
+            self._window_active
+            and self._window_resume_at is not None
+            and self._window_resume_at <= _aware(_now) + timedelta(seconds=1)
+        ):
+            self.hass.async_create_task(
+                self._async_resume_window(), f"{DOMAIN} resume after window"
+            )
         hold_ended = False
         if (
             self.hold
@@ -1739,6 +2102,14 @@ class ComfortController:
         return list(state.attributes.get(ATTR_FAN_MODES) or []) if state else []
 
     async def async_set_fan(self, fan: str) -> None:
+        if self._window_active:
+            if fan not in self.fan_modes():
+                _LOGGER.warning("Schedule: %s has no fan mode '%s'", self.source, fan)
+                return
+            self._window_restore_fan = fan
+            self._save_window()
+            self.async_notify_listeners()
+            return
         state = self.source_state()
         if state is None or state.attributes.get(ATTR_FAN_MODE) == fan:
             return
@@ -1825,6 +2196,9 @@ class ComfortController:
                 _LOGGER.warning("Could not update %s: %s", entity_id, err)
 
     async def _async_write(self) -> None:
+        if self._window_active:
+            await self._async_enforce_window_off()
+            return
         main_off = self.virtual_off or self.proxy_mode() == HVACMode.OFF
         if self.virtual_off:
             # Periodic resync keeps the primary fallback in place, but follower
@@ -1867,6 +2241,9 @@ class ComfortController:
 
     async def _async_write_once(self, heat: float, cool: float) -> None:
         """Set the thermostat to heat/cool now, outside the plan (nothing keeps it there)."""
+        if self._window_active:
+            await self._async_enforce_window_off()
+            return
         if self.virtual_off:
             await self._async_apply_virtual_off(sync_followers=False)
             return
@@ -1910,6 +2287,15 @@ class ComfortController:
         self.runtime.update(new, self.cooling_enabled)
         if was_running:
             self._save_runtime()
+
+        if self._window_active:
+            # Physical changes while guarded never become holds or logical mode changes.
+            # Reassert Off after a direct wall/raw-entity command or a late device report.
+            self.hass.async_create_task(
+                self._async_enforce_window_off(), f"{DOMAIN} keep window suspended"
+            )
+            self.async_notify_listeners()
+            return
 
         invalid_heat_only_mode = (
             not self.cooling_enabled and new.state in (HVACMode.COOL, HVACMode.HEAT_COOL)

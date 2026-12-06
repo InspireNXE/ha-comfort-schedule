@@ -440,7 +440,7 @@
     // menu's choices and times are out of date, so it closes.
     _popContext(st) {
       const a = st?.attributes || {};
-      return JSON.stringify([st?.state, a.status, a.schedule_enabled, a.hold?.until, a.vacation?.start, a.vacation?.end]);
+      return JSON.stringify([st?.state, a.status, a.schedule_enabled, a.hold?.until, a.vacation?.start, a.vacation?.end, a.window?.resume_at]);
     }
 
     // Called after every paint: place the popup under its anchor, kept inside the card,
@@ -1691,6 +1691,13 @@
         return `<div class="st follow paused">
           ${lead("Unavailable", "mdi:lan-disconnect", "Offline")}
           <div class="mid">back to the plan when it returns</div><div></div></div>`;
+      }
+      if (a.status === "window" && a.window?.active) {
+        const open = a.window.phase === "open";
+        const resume = a.window.resume_at ? `resume ${fmtWhen(hass, a.window.resume_at)}` : "waiting for all windows";
+        return `<div class="st follow paused">
+          ${lead(open ? "Window open" : "Window closed", "mdi:window-open", open ? "HVAC off" : "Grace period")}
+          <div class="mid">${esc(open ? "heating and cooling paused" : resume)}</div><div></div></div>`;
       }
       if (!a.schedule_enabled) {
         return `<div class="st follow paused">
