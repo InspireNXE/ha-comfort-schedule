@@ -2847,14 +2847,12 @@
     svg text.bl { fill: var(--cs-text); font-size: 10px; }
     svg .probe { cursor: crosshair; outline: none; }
     svg .probe:focus-visible { stroke: var(--cs-accent); stroke-width: 2; }
-    /* Legend over the chart: the left-hand scale's lines on the left, the outdoor line (its own
-       scale) on the right, over the axis it's read on. */
+    /* Legend over the chart for the lines read on the left-hand scale. The outdoor line's
+       sample is on its own scale, at the right-hand axis. */
     .legend {
-      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; min-height: 16px; margin-bottom: -8px;
+      display: flex; flex-wrap: wrap; gap: 4px 12px; min-height: 16px; margin-bottom: -8px;
       font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted);
     }
-    .legend > span { display: flex; flex-wrap: wrap; gap: 4px 12px; }
-    .legend > .r { margin-left: auto; }
     .legend .k { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
     .legend svg { width: 18px; height: 8px; display: inline-block; flex: none; }
     .legend i { width: 10px; height: 10px; border-radius: 2px; flex: none; }
@@ -3253,7 +3251,12 @@
         d += `L${x(h.end).toFixed(1)},${oy(outdoor[outdoor.length - 1].v).toFixed(1)}`;
         s += `<path class="out" d="${d}" fill="none" stroke="var(--cs-muted)" stroke-width="1.5" stroke-dasharray="1 3" stroke-linecap="round"/>`;
         s += `<text class="ol" x="${W - R + 6}" y="${T + 8}">${oMax}°</text><text class="ol" x="${W - R + 6}" y="${H - B - 2}">${oMin}°</text>`;
-        s += `<text class="ol" x="${W - R + 6}" y="${(T + H - B) / 2 + 3}">out</text>`;
+        // The scale's label carries a sample of the line it's for (the legend covers the left-hand scale).
+        const mid = (T + H - B) / 2;
+        if (!this._config.hide_legend) {
+          s += `<path d="M${W - R + 7},${mid - 6}H${W - R + 21}" stroke="var(--cs-muted)" stroke-width="1.5" stroke-dasharray="1 3" stroke-linecap="round"/>`;
+        }
+        s += `<text class="ol" x="${W - R + 6}" y="${mid + 7}">out<title>Outdoor temperature, on the right-hand scale</title></text>`;
       }
       // Indoor temperature.
       const tp = pts.filter((p) => p.temp !== null);
@@ -3264,7 +3267,7 @@
         s += `<path d="${d}" fill="none" stroke="var(--cs-text)" stroke-width="2" stroke-linejoin="round"/>`;
         s += `<circle cx="${x(h.end)}" cy="${y(last.temp)}" r="4" fill="var(--cs-text)"/>`;
       }
-      this._drawn = { indoor: tp.length > 0, heat: !!hp, cool: !!cp, heating: runs.has("heating"), cooling: runs.has("cooling"), outdoor: outdoor.length > 0 };
+      this._drawn = { indoor: tp.length > 0, heat: !!hp, cool: !!cp, heating: runs.has("heating"), cooling: runs.has("cooling") };
       // Tapped moment: a marker line (and a dot on the temperature line) with its details popup.
       this._geo = { W, x0: L, x1: W - R };
       const probing = this._pop && this._pop.key === ".pa" && this._probeT !== undefined;
@@ -3283,8 +3286,8 @@
       return this._chartBox(`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Indoor temperature and set points">${s}</svg>`);
     }
 
-    // What each line is, drawn the way the chart draws it, listing only what's on the chart now.
-    // Read after _chart(), which records what it drew.
+    // What each line on the left-hand scale is, drawn the way the chart draws it, listing only
+    // what's on the chart now. Read after _chart(), which records what it drew.
     _legend() {
       if (this._config.hide_legend) return "";
       const d = this._drawn || {};
@@ -3292,15 +3295,14 @@
         `<svg viewBox="0 0 18 8" aria-hidden="true"><path d="M1 4H17" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-linecap="${cap}"${dash ? ` stroke-dasharray="${dash}"` : ""}/></svg>`;
       const run = (color) => `<i style="background:color-mix(in srgb, ${color} 30%, transparent)"></i>`;
       const key = (swatch, label) => `<span class="k">${swatch}${label}</span>`;
-      const left = [
+      const keys = [
         d.indoor && key(line("var(--cs-text)", 2), "Indoor"),
         d.heat && key(line("var(--cs-heat)", 1.5, "4 4"), "Heat to"),
         d.cool && key(line("var(--cs-cool)", 1.5, "4 4"), "Cool to"),
         d.heating && key(run("var(--cs-heat)"), "Heating"),
         d.cooling && key(run("var(--cs-cool)"), "Cooling"),
       ].filter(Boolean).join("");
-      const right = d.outdoor ? `<span class="r">${key(line("var(--cs-muted)", 1.5, "1 3", "round"), "Outdoor (right scale)")}</span>` : "";
-      return `<div class="legend"><span class="l">${left}</span>${right}</div>`;
+      return `<div class="legend">${keys}</div>`;
     }
 
     _render() {

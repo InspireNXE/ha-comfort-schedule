@@ -75,7 +75,7 @@ Press **Edit** to drag block edges, split and delete blocks, set heat and cool (
 
 ### HVAC health
 
-Indoor temperature against the set points, with runs shaded and the schedule underneath. A legend over the chart names each line, with the outdoor line (which has its own scale) on the right, over its axis. Point at the chart with a mouse, or tap it, for the details at any moment; a click keeps them there. When a run isn't getting anywhere, the card says so and a warning goes to your notify target and **Settings › Repairs**.
+Indoor temperature against the set points, with runs shaded and the schedule underneath. A legend over the chart names the lines on the left-hand scale; the outdoor line's own scale, on the right, carries a sample of its dotted line. Point at the chart with a mouse, or tap it, for the details at any moment; a click keeps them there. When a run isn't getting anywhere, the card says so and a warning goes to your notify target and **Settings › Repairs**.
 
 <table>
   <tr>
