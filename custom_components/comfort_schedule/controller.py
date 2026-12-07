@@ -797,6 +797,10 @@ class ComfortController:
     def _save(self) -> None:
         self._store.async_delay_save(self._data_to_save, 1)
 
+    async def async_save_now(self) -> None:
+        """Persist controller state before a reload can construct its replacement."""
+        await self._store.async_save(self._data_to_save())
+
     @callback
     def _data_to_save(self) -> dict[str, Any]:
         # Still waiting for the presence entities (and not for long): keep what was saved,
@@ -1524,16 +1528,11 @@ class ComfortController:
             target_mode = self.effective_period_mode(period.mode) or target_mode
             target_fan = period.fan or target_fan
         followers_off = set(restore.get("followers_off") or [])
-        if target_mode and target_mode != HVACMode.OFF:
+        if target_mode:
             try:
                 await self.async_set_mode(str(target_mode), exclude_followers=followers_off)
             except HomeAssistantError as err:
                 _LOGGER.warning("Could not restore %s after the window pause: %s", self.source, err)
-        elif target_mode == HVACMode.OFF:
-            if self.virtual_off:
-                await self._async_apply_virtual_off()
-            else:
-                await self._async_set_followers_off(self.off_fallback_temperature)
         if target_fan and target_mode != HVACMode.OFF:
             await self.async_set_fan(str(target_fan))
         if self.desired() is None and target_mode != HVACMode.OFF:
@@ -2184,6 +2183,12 @@ class ComfortController:
         return list(state.attributes.get(ATTR_FAN_MODES) or []) if state else []
 
     async def async_set_fan(self, fan: str) -> None:
+        if self.window_suppressed:
+            if self._window_restore is not None:
+                self._window_restore["fan"] = fan
+                self._save()
+                self.async_notify_listeners()
+            return
         state = self.source_state()
         if state is None or state.attributes.get(ATTR_FAN_MODE) == fan:
             return

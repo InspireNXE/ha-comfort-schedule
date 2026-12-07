@@ -18,8 +18,6 @@ from homeassistant.components.climate import (
     ATTR_TARGET_TEMP_HIGH,
     ATTR_TARGET_TEMP_LOW,
     ATTR_TARGET_TEMP_STEP,
-    DOMAIN as CLIMATE_DOMAIN,
-    SERVICE_SET_FAN_MODE,
     ClimateEntity,
     ClimateEntityFeature,
     HVACAction,
@@ -416,12 +414,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         await self.controller.async_set_mode(hvac_mode)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
-        await self.hass.services.async_call(
-            CLIMATE_DOMAIN,
-            SERVICE_SET_FAN_MODE,
-            {ATTR_ENTITY_ID: self.controller.source, ATTR_FAN_MODE: fan_mode},
-            blocking=True,
-        )
+        await self.controller.async_set_fan(fan_mode)
 
     async def async_turn_off(self) -> None:
         await self.async_set_hvac_mode(HVACMode.OFF)

@@ -28,7 +28,7 @@
 <body class="dark">
 <div class="bar">
   <span>Theme <button data-theme="dark" class="on">Dark</button><button data-theme="light">Light</button></span>
-  <span>State <button data-state="follow" class="on">Following</button><button data-state="hold">Hold</button><button data-state="paused">Paused</button><button data-state="problem">Problem</button><button data-state="vacation">Vacation</button><button data-state="away">Away</button><button data-state="early">Early start</button><button data-state="slow">Slowdown</button><button data-state="heatonly">Heating only</button><button data-state="offblock">Off block, heat only</button></span>
+  <span>State <button data-state="follow" class="on">Following</button><button data-state="hold">Hold</button><button data-state="paused">Paused</button><button data-state="windowopen">Window open</button><button data-state="windowdelay">Window pause</button><button data-state="problem">Problem</button><button data-state="vacation">Vacation</button><button data-state="away">Away</button><button data-state="early">Early start</button><button data-state="slow">Slowdown</button><button data-state="heatonly">Heating only</button><button data-state="offblock">Off block, heat only</button></span>
   <span>Fail <button data-fail="service">Service calls</button><button data-fail="ws">History</button></span>
 </div>
 <div id="errors"></div>
@@ -156,7 +156,7 @@
     last_run: { kind: 'heat', end: new Date(now - 2 * 3600e3).toISOString() },
     runtime: runtime(),
     health_rules: { heat_minutes: 45, cool_minutes: 60, min_progress: 1, wrong_way: 0.8, notify_entity: 'notify.alerts' },
-    status: 'schedule', vacation: null, away: false, presence: true, early_start: null,
+    status: 'schedule', vacation: null, away: false, presence: true, early_start: null, window: null,
     outdoor_entity: 'sensor.outdoor_temperature', outdoor_temperature: 32.6, followers: [],
     costs: { heat: 0.85, cool: 0.42, currency: 'USD' },
     filter: { hours: 212.4, limit: 300, since: new Date(now - 41 * 864e5).toISOString().slice(0, 10), due: false },
@@ -170,6 +170,10 @@
     follow: {},
     hold: { hold: { heat: 72, cool: 75, until: new Date(now + 3 * 3600e3).toISOString(), started: new Date(now - 20 * 60e3).toISOString() }, heat_setpoint: 72, cool_setpoint: 75 },
     paused: { schedule_enabled: false, next_change: null, next_period: null },
+    windowopen: { _state: 'off', hvac_action: 'off', status: 'window_open',
+      window: { contacts: ['binary_sensor.patio_window'], open_contacts: ['binary_sensor.patio_window'], unavailable_contacts: [], unavailable_behavior: 'last_known', delay_minutes: 2, phase: 'open', delay_started: null, resume_at: null } },
+    windowdelay: { _state: 'off', hvac_action: 'off', status: 'window_delay',
+      window: { contacts: ['binary_sensor.patio_window'], open_contacts: [], unavailable_contacts: [], unavailable_behavior: 'last_known', delay_minutes: 2, phase: 'delay', delay_started: new Date(now - 30e3).toISOString(), resume_at: new Date(now + 90e3).toISOString() } },
     vacation: { status: 'vacation', heat_setpoint: 60, cool_setpoint: 82,
       vacation: { start: new Date(now - 26 * 3600e3).toISOString(), end: new Date(now + 2 * 864e5 + 3 * 3600e3).toISOString(), heat: 60, cool: 82 } },
     away: { status: 'away', away: true, heat_setpoint: 62, cool_setpoint: 80 },
@@ -194,6 +198,7 @@
     states: {
       'climate.living_room_thermostat': { state: 'heat', last_updated: 'x', attributes: { friendly_name: 'Living Room Thermostat' } },
       'climate.living_room_comfort': { state: 'heat_cool', attributes: base },
+      'binary_sensor.patio_window': { state: 'on', attributes: { friendly_name: 'Patio window' } },
     },
     callService: (d, s, data) => {
       calls.push([d, s, data]);

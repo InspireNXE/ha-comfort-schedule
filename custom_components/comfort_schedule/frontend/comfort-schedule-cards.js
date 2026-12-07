@@ -122,9 +122,8 @@
   const MODE_LABELS = { off: "Off", heat: "Heat", cool: "Cool", heat_cool: "Heat/Cool" };
   const MODE_ICONS = { off: "mdi:power", heat: "mdi:fire", cool: "mdi:snowflake", heat_cool: "mdi:sun-snowflake-variant" };
 
-  // Colors picked per label in the schedule editor (saved with the schedule). Each card sets
-  // this from its thermostat before drawing; labels without one use the keyword defaults.
-  let LABEL_COLORS = {};
+  // Colors picked per label in the schedule editor (saved with the schedule). They stay local
+  // to a card: several thermostats can use the same label with different colors.
   const PALETTE = ["#6A60D6", "#D08A2A", "#8C98A5", "#2E9E6B", "#3A8FB7", "#B2567A", "#C0663A", "#7A9A2E", "#D4537E", "#1D9E75"];
 
   // The mode a "Use current" block runs in: the nearest earlier block (wrapping round the
@@ -144,10 +143,10 @@
   }
 
   // Details popup for one schedule block (schedule card and the thermostat's week strip).
-  function blockInfoHtml(hass, week, d, i, fans) {
+  function blockInfoHtml(hass, week, d, i, fans, colors = {}) {
     const day = week[d], p = day[i];
     const end = i + 1 < day.length ? day[i + 1].start : 1440;
-    return `<div class="ph"><span class="sw" style="background:${labelColor(p.label)}"></span>${esc(p.label)}</div>
+    return `<div class="ph"><span class="sw" style="background:${labelColor(p.label, colors)}"></span>${esc(p.label)}</div>
       <div class="ps">${DAYS[d]} · ${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</div>
       <dl>
         <dt>Heat to</dt><dd style="color:var(--cs-heat-ink)">${fmtTemp(p.heat)}°</dd>
@@ -157,8 +156,8 @@
       </dl>`;
   }
 
-  function labelColor(label) {
-    if (LABEL_COLORS[label]) return LABEL_COLORS[label];
+  function labelColor(label, colors = {}) {
+    if (colors[label]) return colors[label];
     const s = String(label || "").toLowerCase();
     if (s.includes("sleep") || s.includes("night")) return "#6A60D6";
     if (s.includes("wake") || s.includes("morning")) return "#D08A2A";
@@ -503,8 +502,16 @@
 
     setConfig(config) {
       if (!config || !config.entity) throw new Error('Set "entity" to a Comfort Schedule thermostat (climate.…)');
-      this._config = config;
-      if (this._hass) this._st = this._hass.states[config.entity]; // the editor may have picked another entity
+      const previousEntity = this._config?.entity;
+      // Lovelace editors are allowed to reuse and mutate their config object. Keep an instance
+      // copy so one card can never start following a sibling card's selected thermostat.
+      this._config = { ...config };
+      if (previousEntity && previousEntity !== this._config.entity) {
+        this._dropPop();
+        this._msg = "";
+        this._configEntityChanged?.(previousEntity, this._config.entity);
+      }
+      if (this._hass) this._st = this._hass.states[this._config.entity]; // the editor may have picked another entity
       this._render();
     }
 
@@ -636,7 +643,6 @@
         this._paint("", `<ha-card><div class="warn">Entity not found: ${esc(this._config.entity)}</div></ha-card>`);
         return true;
       }
-      LABEL_COLORS = this._labelColors();
       return false;
     }
 
@@ -659,6 +665,10 @@
     // Label colors in effect for this card (the schedule editor overrides this with its draft).
     _labelColors() {
       return this.stateObj.attributes.label_colors || {};
+    }
+
+    _labelColor(label) {
+      return labelColor(label, this._labelColors());
     }
 
     _onAction() {}
@@ -1348,7 +1358,7 @@
           const end = i + 1 < day.length ? day[i + 1].start : 1440;
           const key = `.wk .b[data-d="${d}"][data-i="${i}"]`;
           const open = this._pop && this._pop.key === key;
-          return `<div class="b ${open ? "open" : ""}" style="left:${(p.start / 14.4).toFixed(2)}%;width:${((end - p.start) / 14.4).toFixed(2)}%;--bc:${labelColor(p.label)}"
+          return `<div class="b ${open ? "open" : ""}" style="left:${(p.start / 14.4).toFixed(2)}%;width:${((end - p.start) / 14.4).toFixed(2)}%;--bc:${this._labelColor(p.label)}"
             data-action="info" data-pop="1" data-d="${d}" data-i="${i}" role="button" tabindex="0"
             aria-label="${esc(`${DAYS[d]} ${p.label}, ${fmtMinutes(hass, p.start)} to ${fmtMinutes(hass, end)}`)}"></div>`;
         }).join("");
@@ -1653,7 +1663,7 @@
         case "info": {
           const d = Number(el.dataset.d), i = Number(el.dataset.i);
           if (!Array.isArray(a.schedule) || !a.schedule[d] || !a.schedule[d][i]) return undefined;
-          return this._togglePop(`.wk .b[data-d="${d}"][data-i="${i}"]`, blockInfoHtml(this._hass, a.schedule, d, i, a.fan_modes));
+          return this._togglePop(`.wk .b[data-d="${d}"][data-i="${i}"]`, blockInfoHtml(this._hass, a.schedule, d, i, a.fan_modes, this._labelColors()));
         }
         case "mode-menu": {
           const mode = this.stateObj.state;
@@ -1746,7 +1756,7 @@
       const hass = this._hass;
       const range = (heat, cool) => cool === undefined || cool === null ? `${fmtTemp(heat)}°` : `${fmtTemp(heat)}–${fmtTemp(cool)}°`;
       const who = (period) =>
-        `<div class="who" style="--bc:${labelColor(period.label)}"><span class="sw"></span><span class="lbl" title="${esc(period.label)}">${esc(period.label)}</span></div><div class="rng">${range(period.heat, period.cool)}</div>`;
+        `<div class="who" style="--bc:${this._labelColor(period.label)}"><span class="sw"></span><span class="lbl" title="${esc(period.label)}">${esc(period.label)}</span></div><div class="rng">${range(period.heat, period.cool)}</div>`;
       const p = a.period || {};
       // Right column for Hold and Paused: a button showing what Resume returns to.
       const resume = `<button class="resume" data-action="resume" title="Resume the schedule">
@@ -1842,7 +1852,7 @@
         return `<div class="st follow early">
           <div class="now"><div class="cap">Starting early</div>${who(nxt)}</div>
           <div class="mid">${untilBtn("plan-menu", `ready by ${fmtWhen(hass, a.next_change)}`, `Ready by ${fmtWhen(hass, a.next_change)}. Vacation or pause`)}
-            <div class="bar" style="--bc:${labelColor(nxt.label)}"><i style="width:100%"></i></div></div>
+            <div class="bar" style="--bc:${this._labelColor(nxt.label)}"><i style="width:100%"></i></div></div>
           <div class="next"><div class="cap">Instead of</div>${who(p)}</div></div>`;
       }
       let pct = 0;
@@ -1857,7 +1867,7 @@
       return `<div class="st follow">
         <div class="now"><div class="cap">Now</div>${who(p)}</div>
         <div class="mid">${untilBtn("plan-menu", untilText, `${untilText}. Vacation or pause`)}
-          <div class="bar" style="--bc:${labelColor(p.label)}"><i style="width:${pct.toFixed(1)}%"></i></div></div>
+          <div class="bar" style="--bc:${this._labelColor(p.label)}"><i style="width:${pct.toFixed(1)}%"></i></div></div>
         ${nextCol}
       </div>`;
     }
@@ -2310,6 +2320,19 @@
       return 9;
     }
 
+    // Some dashboard containers reuse a card element when their config changes. None of the
+    // editing state from thermostat A may survive when that element is assigned thermostat B.
+    _configEntityChanged() {
+      this._draft = null;
+      this._draftColors = null;
+      this._editing = false;
+      this._sel = null;
+      this._copyScope = "block";
+      this._pendingNote = "";
+      this._dirty = false;
+      this._gripping = false;
+    }
+
     // ---------------------------------------------------------------- dragging block edges
 
     // Edit mode: drag the selected block's edge to move the boundary with its neighbour.
@@ -2483,7 +2506,7 @@
               const end = i + 1 < day.length ? day[i + 1].start : 1440;
               const len = end - p.start;
               const sel = editing && this._sel.d === d && this._sel.i === i;
-              const color = labelColor(p.label);
+              const color = this._labelColor(p.label);
               // Small icons for blocks that switch the mode or fan when they start.
               const icons = [
                 p.mode && p.mode !== "off" ? `<ha-icon icon="${MODE_ICONS[p.mode]}"></ha-icon>` : "", // "Off" says it already
@@ -2560,7 +2583,7 @@
 
       const editor = `<div class="editor">
         <div class="ehead">
-          <div class="title"><span class="swatch" style="--bc:${labelColor(p.label)}"></span>${DAYS[d]} · ${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</div>
+          <div class="title"><span class="swatch" style="--bc:${this._labelColor(p.label)}"></span>${DAYS[d]} · ${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</div>
           <div class="actions">
             <button class="btn" data-action="split" ${end - p.start < STEP_MIN * 2 ? "disabled" : ""}>Split</button>
             <button class="btn" data-action="delete" ${day.length < 2 ? "disabled" : ""}>Delete</button>
@@ -2692,7 +2715,7 @@
         case "info": {
           // Read-only view: tap a block for its details (hover tooltips don't exist on phones).
           const bd = Number(el.dataset.d), bi = Number(el.dataset.i);
-          const html = blockInfoHtml(this._hass, this._week(), bd, bi, this.stateObj.attributes.fan_modes);
+          const html = blockInfoHtml(this._hass, this._week(), bd, bi, this.stateObj.attributes.fan_modes, this._labelColors());
           return this._togglePop(`.blk[data-d="${bd}"][data-i="${bi}"]`, html);
         }
         case "edit":
@@ -2901,10 +2924,18 @@
 
     setConfig(config) {
       const old = this._config;
+      const entityChanged = old && old.entity !== config?.entity;
+      if (entityChanged) {
+        this._hist = null;
+        this._histErr = "";
+        this._hours = null;
+        this._srcUpdated = null;
+        this._fetchedAt = 0;
+        this._loading = false;
+      }
       super.setConfig(config);
       if (old && ["entity", "hours", "hide_outdoor"].some((k) => old[k] !== config[k])) {
         // Changed in the card editor: load the new window now, not at the next refresh.
-        if (old.entity !== config.entity) this._hist = null;
         this._hours = null;
         this._loading = !!this._hist;
         this._fetchedAt = 0;
@@ -3054,7 +3085,7 @@
           ${cool !== null ? `<dt>Cool to</dt><dd style="color:var(--cs-cool-ink)">${fmtTemp(cool)}°</dd>` : ""}
           <dt>Thermostat</dt><dd>${esc(MODE_LABELS[p.s] || p.s || "–")}</dd>
           <dt>Doing</dt><dd>${esc(doing)}</dd>
-          ${block ? `<dt>Schedule</dt><dd><span class="sw" style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;background:${labelColor(block.label)}"></span>${esc(block.label)}</dd>` : ""}
+          ${block ? `<dt>Schedule</dt><dd><span class="sw" style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;background:${this._labelColor(block.label)}"></span>${esc(block.label)}</dd>` : ""}
         </dl>`;
     }
 
@@ -3084,15 +3115,19 @@
 
     async _fetch(source) {
       this._fetching = true;
+      const entity = this._config.entity;
       const hours = this._hoursNow();
+      const outdoorId = this._outdoorId();
       const end = new Date();
       const start = new Date(end.getTime() - hours * 3600e3);
+      let nextHist = null;
+      let nextError = "";
       try {
         const res = await this._hass.callWS({
           type: "history/history_during_period",
           start_time: start.toISOString(),
           end_time: end.toISOString(),
-          entity_ids: [source, ...(this._outdoorId() ? [this._outdoorId()] : [])],
+          entity_ids: [source, ...(outdoorId ? [outdoorId] : [])],
           minimal_response: false,
           no_attributes: false,
           significant_changes_only: false,
@@ -3113,19 +3148,26 @@
             target: num(attrs.temperature),
           });
         }
-        const out = this._outdoorId();
-        const outdoor = out ? this._outdoorPts(res && res[out], start.getTime(), out.startsWith("weather.")) : [];
-        this._hist = { start: start.getTime(), end: end.getTime(), pts, outdoor };
-        this._histErr = "";
+        const outdoor = outdoorId ? this._outdoorPts(res && res[outdoorId], start.getTime(), outdoorId.startsWith("weather.")) : [];
+        nextHist = { entity, source, start: start.getTime(), end: end.getTime(), pts, outdoor };
       } catch (err) {
-        this._histErr = err?.message || String(err);
+        nextError = err?.message || String(err);
       }
       this._fetching = false;
       const wanted = this.stateObj?.attributes?.source_entity;
-      if (wanted && (hours !== this._hoursNow() || wanted !== source)) {
-        // Another timeframe (or entity) was picked while this one loaded: fetch that instead.
-        this._fetch(wanted);
+      const requestChanged = entity !== this._config.entity || hours !== this._hoursNow() || wanted !== source || outdoorId !== this._outdoorId();
+      if (requestChanged) {
+        // Another timeframe or entity was picked while this one loaded. Discard the old result
+        // completely, so thermostat A is never painted in thermostat B's card while B loads.
+        if (wanted) this._fetch(wanted);
+        else this._loading = false;
         return;
+      }
+      if (nextHist) {
+        this._hist = nextHist;
+        this._histErr = "";
+      } else {
+        this._histErr = nextError;
       }
       this._loading = false;
       this._fetchedAt = Date.now();
@@ -3134,6 +3176,10 @@
 
     _chart() {
       const h = this._hist;
+      const source = this.stateObj?.attributes?.source_entity;
+      if (h && (h.entity !== this._config.entity || h.source !== source)) {
+        return this._chartBox(`<div class="empty">Loading history…</div>`);
+      }
       if (!h || !h.pts.length) return this._chartBox(`<div class="empty">${esc(this._histErr || "Loading history…")}</div>`);
       const hass = this._hass;
       // Card content width (host width minus ha-card's 16px padding on each side).
@@ -3183,7 +3229,7 @@
       const bandY = H - B + 4;
       this._scheduleBand(h.start, h.end).forEach((seg) => {
         const x0 = x(seg.t0), x1 = x(seg.t1), w = Math.max(0, x1 - x0 - 2);
-        const color = labelColor(seg.label);
+        const color = this._labelColor(seg.label);
         s += `<rect x="${(x0 + 1).toFixed(1)}" y="${bandY}" width="${w.toFixed(1)}" height="${BAND}" rx="3" style="fill:color-mix(in srgb, ${color} 45%, var(--cs-bg))"><title>${esc(seg.label)}</title></rect>`;
         if (w > seg.label.length * 5.6 + 12) s += `<text class="bl" x="${(x0 + 7).toFixed(1)}" y="${bandY + 11.5}">${esc(seg.label)}</text>`;
       });
