@@ -34,6 +34,7 @@ Thermostat schedules in Home Assistant usually mean one automation per time chan
 - **Health warnings** when runs don't move the temperature, move it the wrong way, or get slower over the weeks. Plus a filter reminder.
 - **Runtime tracking** by day, week, month and year, with a cost estimate and weather-adjusted comparison.
 - **More than one thermostat** can follow the same schedule.
+- **Window contacts** stop heating and cooling while airing, with a short configurable pause before it resumes.
 - **Battery-friendly**: writes only when something changes.
 - **Four cards** with visual editors. No resources to add.
 
@@ -137,6 +138,9 @@ Add the integration once per thermostat, or put several thermostats on one sched
 | Presence | People or trackers | none | Anyone home, in a zone, or unavailable counts as home. |
 | | Away heat / Away cool | none | Heat-only systems need only Away heat; cooling systems need both. |
 | | Wait this long after the last person leaves | 10 min | |
+| Windows | Window contacts | none | Any binary sensor; `on` means open. One open contact stops every thermostat on this schedule. |
+| | Wait after the last window closes | 2 min | 0–30 minutes in half-minute steps. |
+| | When a contact is unavailable | last known | Or assume closed / assume open. A never-seen contact defaults to closed with “last known”. |
 | Weather, cost and filter | Outdoor temperature | none | A sensor or weather entity. |
 | | Similar weather is within | 10°F / 5.5°C | For early start and the slowdown check. |
 | | Degree-day base temperature | 65°F / 18°C | For weather-adjusted runtime. Lower it for a well-insulated home. |
@@ -166,7 +170,7 @@ A device (e.g. "Living Room Comfort") with:
 | `binary_sensor.living_room_comfort_filter_change_due` | On when the filter is due. |
 | `button.living_room_comfort_filter_changed` | Press after changing the filter. |
 
-The climate entity exposes `cooling_enabled`, `virtual_off`, and `off_fallback_temperature` for dashboards and diagnostics. In heating-only mode its public schedule, period, hold, vacation, runtime, learning, health-rule, and cost attributes omit cooling data; the retained internal values return if cooling is enabled again.
+The climate entity exposes `cooling_enabled`, `virtual_off`, `off_fallback_temperature`, and a `window` object for dashboards and diagnostics. The window object includes the configured, open and unavailable contacts, the current phase and its resume time. In heating-only mode its public schedule, period, hold, vacation, runtime, learning, health-rule, and cost attributes omit cooling data; the retained internal values return if cooling is enabled again.
 Retained schedule blocks set to Cool are treated as Off while cooling is disabled, and Heat/Cool blocks are treated as Heat. The stored modes are unchanged, so they return if cooling is enabled again.
 
 ### Actions
@@ -177,6 +181,7 @@ All target the Comfort Schedule thermostat.
 |---|---|
 | `comfort_schedule.set_hold` | Hold `heat` and/or `cool`. `duration`: `next_period`, minutes (up to a week), or `indefinite`. |
 | `comfort_schedule.resume_schedule` | End any hold and turn the schedule on. |
+| `comfort_schedule.resume_window_pause` | Skip the delay after every window is closed. An open contact cannot be bypassed. |
 | `comfort_schedule.pause_schedule` | Stop following the schedule; set points stay. |
 | `comfort_schedule.set_schedule` | Replace the week: 7 days, Monday first, each a list of blocks with `start` (minutes after midnight, 5-minute steps, first at 0), `heat`, and—when cooling is enabled—`cool`, plus optional `label`, `mode`, `fan`. Optional `label_colors`. |
 | `comfort_schedule.set_vacation` | Hold `heat` and, when enabled, `cool` from `start` (default now) to `end`, then resume. |
@@ -203,6 +208,7 @@ data:
 - **Mode and fan per block** (optional) apply when a block starts, not during a hold, vacation or Away.
 - **Holds** start from any manual change, including at the wall. They survive restarts.
 - **Presence.** Away starts once everyone has been gone for the delay, and ends the moment anyone is back. It carries over restarts. Turn the **Away mode** switch off to keep the schedule regardless, say with guests in the house, or from an automation as you head home.
+- **Windows.** Any selected contact reporting `on` immediately turns the main thermostat and its followers off. The schedule, holds, vacations and Away continue underneath, so the state that is current after the last window closes and the configured delay ends is restored. The thermostat card can skip only that delay, never an actually open window. Contact state and an active delay carry over restarts.
 - **Early start** applies the next block's set points early, based on how fast the room has heated or cooled lately (at least 3 runs in 30 days, in similar weather if you have an outdoor sensor). With a weather entity as the outdoor temperature, "similar weather" is the hourly forecast's average until the block, so an evening about to turn cold starts sooner.
 - **Cold snap guard.** With a weather entity as the outdoor temperature and a cold snap temperature set, the hourly forecast is checked every 30 minutes. While the low in the next 24 hours is at or below it, each block's heat set point is kept within the cold snap setback (3°F by default) of the warmest heat set point of today and tomorrow: a 62°F night under a 70°F day becomes 67°F, so the house doesn't fall so far that the furnace can't catch up by morning. Holds, vacations and Away are left alone. The thermostat's `cold_snap` attribute shows the forecast low and whether it's on.
 - **More thermostats** get the same set points (plus their offset) and mode. Changes made on them directly are put back within 10 minutes. Health and runtime follow only the main thermostat.

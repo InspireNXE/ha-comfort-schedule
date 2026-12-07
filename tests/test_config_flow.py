@@ -97,6 +97,7 @@ def _sections(**overrides: dict) -> dict:
         "health": {"heat_minutes": 45, "cool_minutes": 60, "min_progress": 1, "wrong_way": 0.8, "trend_drop": 25},
         "heat_cool": {"changeover_margin": 1, "changeover_minutes": 30, "force_heat_cool_emulation": False},
         "presence": {"away_delay": 10},
+        "windows": {"window_delay": 2, "window_unavailable_behavior": "last_known"},
         "energy": {"filter_hours": 300},
         "learning": {"early_start_max": 0, "suggestions": True},
         "thermostats": {},
@@ -158,11 +159,49 @@ async def test_options_form_shows_saved_values(hass: HomeAssistant, thermostat: 
     assert result["type"] is FlowResultType.FORM
     fields = {str(k): v for k, v in result["data_schema"].schema.items()}
     assert "off_fallback_temperature" not in fields
-    for name in ("health", "heat_cool", "presence", "energy", "learning", "thermostats"):
+    for name in ("health", "heat_cool", "presence", "windows", "energy", "learning", "thermostats"):
         assert name in fields
     presence = {str(k): k for k in fields["presence"].schema.schema}
     assert presence["away_heat"].description == {"suggested_value": 62}
     assert presence["presence_entities"].description == {"suggested_value": ["person.sam"]}
+
+
+async def test_window_options_and_fallback_validation(
+    hass: HomeAssistant, thermostat: str
+) -> None:
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    state = hass.states.get(SOURCE)
+    hass.states.async_set(SOURCE, state.state, {**state.attributes, "hvac_modes": ["heat"]})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE},
+        options={"cooling_enabled": False},
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    form = _sections(
+        windows={
+            "window_entities": ["binary_sensor.kitchen_window"],
+            "window_delay": 2.5,
+            "window_unavailable_behavior": "open",
+        },
+    )
+    form["cooling_enabled"] = False
+    form.pop("deadband")
+    form.pop("heat_cool")
+    form["health"].pop("cool_minutes")
+    form["presence"].pop("away_cool", None)
+    result = await hass.config_entries.options.async_configure(result["flow_id"], form)
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"off_fallback_temperature": "window_off_required"}
+    form["off_fallback_temperature"] = 45
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.options.async_configure(result["flow_id"], form)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options["window_entities"] == ["binary_sensor.kitchen_window"]
+    assert entry.options["window_delay"] == 2.5
+    assert entry.options["window_unavailable_behavior"] == "open"
 
 
 async def test_options_show_fallback_only_without_native_off(
@@ -235,6 +274,7 @@ async def test_heat_only_options_hide_and_preserve_cooling(hass: HomeAssistant, 
             "hold_default": "next_period",
             "health": {"heat_minutes": 45, "min_progress": 1, "wrong_way": 0.8, "trend_drop": 25},
             "presence": {"away_delay": 10},
+            "windows": {"window_delay": 2, "window_unavailable_behavior": "last_known"},
             "energy": {"filter_hours": 300, "similar_weather": 10, "degree_day_base": 65},
             "learning": {"early_start_max": 0, "suggestions": True},
             "thermostats": {},

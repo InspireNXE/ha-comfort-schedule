@@ -53,6 +53,9 @@ CONF_TREND_DROP = "trend_drop"
 CONF_SUGGESTIONS = "suggestions"
 CONF_COLD_SNAP_BELOW = "cold_snap_below"
 CONF_COLD_SNAP_SETBACK = "cold_snap_setback"
+CONF_WINDOWS = "window_entities"
+CONF_WINDOW_DELAY = "window_delay"
+CONF_WINDOW_UNAVAILABLE = "window_unavailable_behavior"
 
 DEFAULT_HOLD = "next_period"
 DEFAULT_HEAT_MINUTES = 45
@@ -75,6 +78,12 @@ DEFAULT_EARLY_START = 0
 DEFAULT_COLD_SNAP_SETBACK = {"°F": 3.0, "°C": 1.5}
 # Warn when runs get this much slower (percent) than they used to be (0 turns it off).
 DEFAULT_TREND_DROP = 25
+DEFAULT_WINDOW_DELAY = 2.0
+
+WINDOW_LAST_KNOWN = "last_known"
+WINDOW_CLOSED = "closed"
+WINDOW_OPEN = "open"
+WINDOW_UNAVAILABLE_CHOICES = [WINDOW_LAST_KNOWN, WINDOW_CLOSED, WINDOW_OPEN]
 
 HOLD_NEXT_PERIOD = "next_period"
 HOLD_INDEFINITE = "indefinite"
@@ -112,6 +121,7 @@ SERVICE_CANCEL_VACATION = "cancel_vacation"
 SERVICE_FILTER_CHANGED = "filter_changed"
 SERVICE_APPLY_SUGGESTION = "apply_suggestion"
 SERVICE_DISMISS_SUGGESTION = "dismiss_suggestion"
+SERVICE_RESUME_WINDOW = "resume_window_pause"
 
 # Degree-days are counted against this outdoor base temperature (°F, °C).
 DEGREE_DAY_BASE = {"°F": 65.0, "°C": 18.0}

@@ -456,7 +456,7 @@
     // menu's choices and times are out of date, so it closes.
     _popContext(st) {
       const a = st?.attributes || {};
-      return JSON.stringify([st?.state, a.status, a.schedule_enabled, a.hold?.until, a.vacation?.start, a.vacation?.end]);
+      return JSON.stringify([st?.state, a.status, a.schedule_enabled, a.hold?.until, a.vacation?.start, a.vacation?.end, a.window?.phase, a.window?.resume_at]);
     }
 
     // Called after every paint: place the popup under its anchor, kept inside the card,
@@ -1603,7 +1603,7 @@
             <button class="icon-btn sched ${weekOpen ? "on" : ""}" data-action="week" title="${weekOpen ? "Hide the week" : "Show the week"}" aria-expanded="${weekOpen}">
               <ha-icon icon="${a.schedule_enabled ? "mdi:calendar-clock" : "mdi:calendar-remove-outline"}"></ha-icon></button>
             ${this._heading(title, sub ? esc(sub) : "") || "<div></div>"}
-            <button class="icon-btn ${mode === "off" ? "on" : ""}" data-action="power" title="${mode === "off" ? "Turn on" : "Turn off"}" aria-pressed="${mode === "off"}" ${unavailable || (mode !== "off" && !(a.hvac_modes || []).includes("off")) ? "disabled" : ""}>
+            <button class="icon-btn ${mode === "off" ? "on" : ""}" data-action="power" title="${a.status === "window_open" ? "Close every window before turning on" : mode === "off" ? "Turn on" : "Turn off"}" aria-pressed="${mode === "off"}" ${unavailable || a.status === "window_open" || (mode !== "off" && !(a.hvac_modes || []).includes("off")) ? "disabled" : ""}>
               <ha-icon icon="mdi:power"></ha-icon></button>
           </div>
           ${weekOpen && weekTop ? week : ""}
@@ -1634,6 +1634,7 @@
         case "power": return this._call("climate", this.stateObj.state === "off" ? "turn_on" : "turn_off");
         case "sched": return this._call(DOMAIN, a.schedule_enabled ? "pause_schedule" : "resume_schedule");
         case "resume": return this._call(DOMAIN, "resume_schedule");
+        case "window-resume": return this._call(DOMAIN, "resume_window_pause");
         case "rt": return this._togglePop(".rtrow", this._runtimePop(a, "totals"));
         case "tstep": {
           const side = el.dataset.side;
@@ -1763,6 +1764,24 @@
       };
 
       const vac = a.vacation;
+      const win = a.window;
+      if (a.status === "window_open" && win) {
+        const names = (win.open_contacts || []).map((id) => hass.states[id]?.attributes?.friendly_name || id);
+        const text = names.length ? names.join(", ") : "Window contact";
+        return `<div class="st follow hold window">
+          ${lead("Window open", "mdi:window-open", esc(text))}
+          <div class="mid">heating and cooling paused</div>
+          <div class="next"><div class="cap">Resume</div><div class="who"><span class="lbl">Close all windows</span></div></div></div>`;
+      }
+      if (a.status === "window_delay" && win) {
+        const untilText = win.resume_at ? `at ${fmtWhen(hass, win.resume_at)}` : "soon";
+        const bar = win.delay_started && win.resume_at ? progress(win.delay_started, win.resume_at, "var(--cs-accent)") : "";
+        return `<div class="st follow hold window">
+          ${lead("Airing pause", "mdi:window-closed", "All windows closed")}
+          <div class="mid"><span>resumes ${esc(untilText)}</span>${bar}</div>
+          <button class="resume" data-action="window-resume" title="Resume heating or cooling now">
+            <span class="cap">Resume now</span>${p.label ? who(p) : `<div class="who"><span class="lbl">Current plan</span></div>`}</button></div>`;
+      }
       if (a.status === "vacation" && vac && !this._pending) {
         const untilText = `until ${fmtWhenFar(hass, vac.end)}`;
         return `<div class="st follow hold vacation">

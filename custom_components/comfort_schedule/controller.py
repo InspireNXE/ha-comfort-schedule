@@ -83,6 +83,9 @@ from .const import (
     CONF_SUGGESTIONS,
     CONF_TREND_DROP,
     CONF_WRONG_WAY,
+    CONF_WINDOWS,
+    CONF_WINDOW_DELAY,
+    CONF_WINDOW_UNAVAILABLE,
     DEFAULT_AWAY_DELAY,
     DEFAULT_CHANGEOVER_MARGIN,
     DEFAULT_CHANGEOVER_MINUTES,
@@ -95,6 +98,7 @@ from .const import (
     DEFAULT_MIN_PROGRESS,
     DEFAULT_TREND_DROP,
     DEFAULT_WRONG_WAY,
+    DEFAULT_WINDOW_DELAY,
     DEGREE_DAY_BASE,
     SIMILAR_WEATHER,
     DOMAIN,
@@ -105,6 +109,9 @@ from .const import (
     STORAGE_VERSION,
     WRITE_COOLDOWN,
     WRITE_GRACE,
+    WINDOW_CLOSED,
+    WINDOW_LAST_KNOWN,
+    WINDOW_OPEN,
 )
 from . import forecast as fc
 from .health import HealthMonitor
@@ -240,6 +247,15 @@ class ComfortController:
         # Followers: what we last sent each one, and how many times in a row.
         self._follower_sent: dict[str, tuple[dict[str, Any], int]] = {}
         self._away_unsub: CALLBACK_TYPE | None = None
+        # Window contacts suppress HVAC without changing the plan that continues underneath.
+        self._window_last: dict[str, bool] = {}
+        self._window_open: list[str] = []
+        self._window_unavailable: list[str] = []
+        self._window_phase: str | None = None  # "open" or "delay"
+        self._window_delay_started: datetime | None = None
+        self._window_resume_at: datetime | None = None
+        self._window_restore: dict[str, Any] | None = None
+        self._window_timer_unsub: CALLBACK_TYPE | None = None
         # One delayed save at a time: asking again would keep pushing the write back.
         self._runtime_pending = False
         self._learn_pending = False
@@ -381,6 +397,38 @@ class ComfortController:
     def presence_entities(self) -> list[str]:
         return list(self._opt(CONF_PRESENCE, None) or [])
 
+    @property
+    def window_entities(self) -> list[str]:
+        return list(dict.fromkeys(self._opt(CONF_WINDOWS, None) or []))
+
+    @property
+    def window_delay(self) -> float:
+        value = _as_float(self._opt(CONF_WINDOW_DELAY, DEFAULT_WINDOW_DELAY))
+        return max(0.0, min(30.0, value if value is not None else DEFAULT_WINDOW_DELAY))
+
+    @property
+    def window_unavailable_behavior(self) -> str:
+        value = str(self._opt(CONF_WINDOW_UNAVAILABLE, WINDOW_LAST_KNOWN))
+        return value if value in (WINDOW_LAST_KNOWN, WINDOW_CLOSED, WINDOW_OPEN) else WINDOW_LAST_KNOWN
+
+    @property
+    def window_suppressed(self) -> bool:
+        return self._window_phase in ("open", "delay")
+
+    def window_info(self) -> dict[str, Any] | None:
+        if not self.window_entities and not self.window_suppressed:
+            return None
+        return {
+            "contacts": self.window_entities,
+            "open_contacts": list(self._window_open),
+            "unavailable_contacts": list(self._window_unavailable),
+            "unavailable_behavior": self.window_unavailable_behavior,
+            "delay_minutes": self.window_delay,
+            "phase": self._window_phase,
+            "delay_started": self._window_delay_started.isoformat() if self._window_delay_started else None,
+            "resume_at": self._window_resume_at.isoformat() if self._window_resume_at else None,
+        }
+
     def _opt_float(self, key: str) -> float | None:
         return _as_float(self._opt(key, None))
 
@@ -496,7 +544,7 @@ class ComfortController:
 
     def proxy_mode(self) -> str | None:
         """The mode to show: Heat/Cool while we're switching between Heat and Cool ourselves."""
-        if self.virtual_off:
+        if self.virtual_off or self.window_suppressed:
             return HVACMode.OFF
         state = self.source_state()
         if state is None:
@@ -602,6 +650,25 @@ class ComfortController:
         self._was_away = bool(data.get("away", False))
         self.away_enabled = bool(data.get("away_enabled", True))
         self._saved_left_at = dt_util.parse_datetime(data["left_at"]) if data.get("left_at") else None
+        saved_window_last = data.get("window_last") or {}
+        if isinstance(saved_window_last, dict):
+            self._window_last = {
+                entity_id: value
+                for entity_id, value in saved_window_last.items()
+                if entity_id in self.window_entities and isinstance(value, bool)
+            }
+        phase = data.get("window_phase")
+        self._window_phase = phase if phase in ("open", "delay") else None
+        self._window_delay_started = (
+            dt_util.parse_datetime(data["window_delay_started"])
+            if data.get("window_delay_started") else None
+        )
+        self._window_resume_at = (
+            dt_util.parse_datetime(data["window_resume_at"])
+            if data.get("window_resume_at") else None
+        )
+        restore = data.get("window_restore")
+        self._window_restore = restore if isinstance(restore, dict) else None
 
         if changed or not data.get("schedule"):
             self._save()
@@ -664,6 +731,14 @@ class ComfortController:
             self._unsubs.append(
                 async_track_state_change_event(self.hass, self.presence_entities, self._presence_changed)
             )
+        if self.window_entities:
+            self._unsubs.append(
+                async_track_state_change_event(self.hass, self.window_entities, self._window_changed)
+            )
+        if self.followers:
+            self._unsubs.append(
+                async_track_state_change_event(self.hass, self.followers, self._window_device_changed)
+            )
         self._update_presence(starting=True)
         self._check_trend()
         self._check_filter()
@@ -694,6 +769,7 @@ class ComfortController:
         # someone has changed them since), so a restart mustn't re-apply them.
         self._period_key = self.active()[:2]
         self._reschedule()
+        self._update_windows(starting=True)
         self._request_write()
 
     @callback
@@ -712,6 +788,9 @@ class ComfortController:
         if self._away_unsub:
             self._away_unsub()
             self._away_unsub = None
+        if self._window_timer_unsub:
+            self._window_timer_unsub()
+            self._window_timer_unsub = None
         self.health.async_stop()
         self._writer.async_shutdown()
 
@@ -743,6 +822,11 @@ class ComfortController:
             "away": self.away or (pending_fresh and self._was_away),
             "away_enabled": self.away_enabled,
             "left_at": left.isoformat() if (left := self._left_at or (self._saved_left_at if pending_fresh else None)) else None,
+            "window_last": {e: value for e, value in self._window_last.items() if e in self.window_entities},
+            "window_phase": self._window_phase,
+            "window_delay_started": self._window_delay_started.isoformat() if self._window_delay_started else None,
+            "window_resume_at": self._window_resume_at.isoformat() if self._window_resume_at else None,
+            "window_restore": self._window_restore,
         }
 
     def vacation_dict(self) -> dict[str, Any] | None:
@@ -919,6 +1003,10 @@ class ComfortController:
 
     def status(self) -> str:
         """What's in charge right now: hold, vacation, paused, away, early or schedule."""
+        if self._window_phase == "open":
+            return "window_open"
+        if self._window_phase == "delay":
+            return "window_delay"
         if (desired := self.desired()) is None:
             return "paused"
         return desired[2]
@@ -1256,6 +1344,236 @@ class ComfortController:
         self._save()
         self.async_notify_listeners()
 
+    # ------------------------------------------------------------------ windows
+
+    def _window_snapshot(self) -> dict[str, Any]:
+        """What to restore when the window override ends without a plan to apply."""
+        heat, cool = self.setpoints()
+        state = self.source_state()
+        return {
+            "mode": self.proxy_mode() or self.last_active_mode,
+            "heat": heat,
+            "cool": cool,
+            "fan": state.attributes.get(ATTR_FAN_MODE) if state else None,
+            "followers_off": [
+                entity_id
+                for entity_id in self.followers
+                if (follower := self.hass.states.get(entity_id)) is not None
+                and follower.state == HVACMode.OFF
+            ],
+        }
+
+    def _window_states(self) -> tuple[list[str], list[str], bool]:
+        """Effective open contacts, unavailable contacts, and whether saved state changed."""
+        opened: list[str] = []
+        unavailable: list[str] = []
+        changed = False
+        behavior = self.window_unavailable_behavior
+        for entity_id in self.window_entities:
+            state = self.hass.states.get(entity_id)
+            if state is not None and state.state in ("on", "off"):
+                value = state.state == "on"
+                if self._window_last.get(entity_id) != value:
+                    self._window_last[entity_id] = value
+                    changed = True
+            else:
+                unavailable.append(entity_id)
+                if behavior == WINDOW_OPEN:
+                    value = True
+                elif behavior == WINDOW_CLOSED:
+                    value = False
+                else:
+                    value = self._window_last.get(entity_id, False)
+            if value:
+                opened.append(entity_id)
+        stale = set(self._window_last) - set(self.window_entities)
+        if stale:
+            for entity_id in stale:
+                self._window_last.pop(entity_id, None)
+            changed = True
+        return opened, unavailable, changed
+
+    @callback
+    def _window_changed(self, _event: Event[EventStateChangedData]) -> None:
+        self._update_windows()
+
+    @callback
+    def _window_device_changed(self, _event: Event[EventStateChangedData]) -> None:
+        if self.window_suppressed:
+            self.hass.async_create_task(
+                self._async_apply_window_off(), f"{DOMAIN} enforce window pause"
+            )
+
+    @callback
+    def _update_windows(self, starting: bool = False) -> None:
+        opened, unavailable, last_changed = self._window_states()
+        display_changed = opened != self._window_open or unavailable != self._window_unavailable
+        self._window_open, self._window_unavailable = opened, unavailable
+        if not self.window_entities:
+            if self.window_suppressed:
+                self.hass.async_create_task(
+                    self._async_resume_window(force=True), f"{DOMAIN} remove window pause"
+                )
+            elif last_changed:
+                self._save()
+            return
+        if opened:
+            if not self.window_suppressed:
+                self._window_restore = self._window_snapshot()
+            self._window_phase = "open"
+            self._window_delay_started = None
+            self._window_resume_at = None
+            self._cancel_window_timer()
+            self._save()
+            self.hass.async_create_task(
+                self._async_apply_window_off(), f"{DOMAIN} pause for window"
+            )
+            if not starting:
+                _LOGGER.info("%s: window open, pausing HVAC", self.entry.title)
+        elif self._window_phase == "open":
+            if self.window_delay <= 0:
+                self.hass.async_create_task(
+                    self._async_resume_window(), f"{DOMAIN} resume after window"
+                )
+            else:
+                now = dt_util.utcnow()
+                self._window_phase = "delay"
+                self._window_delay_started = now
+                self._window_resume_at = now + timedelta(minutes=self.window_delay)
+                self._save()
+                self._schedule_window_timer()
+                self._request_write()
+                _LOGGER.info(
+                    "%s: all windows closed, waiting %s minutes",
+                    self.entry.title,
+                    self.window_delay,
+                )
+        elif self._window_phase == "delay":
+            if self._window_resume_at is None or self._window_resume_at <= dt_util.utcnow():
+                self.hass.async_create_task(
+                    self._async_resume_window(), f"{DOMAIN} resume after window"
+                )
+            else:
+                self._schedule_window_timer()
+        elif last_changed:
+            self._save()
+        if display_changed:
+            self.async_notify_listeners()
+
+    @callback
+    def _cancel_window_timer(self) -> None:
+        if self._window_timer_unsub:
+            self._window_timer_unsub()
+            self._window_timer_unsub = None
+
+    @callback
+    def _schedule_window_timer(self) -> None:
+        self._cancel_window_timer()
+        if self._window_phase == "delay" and self._window_resume_at is not None:
+            self._window_timer_unsub = async_track_point_in_time(
+                self.hass, self._window_timer, self._window_resume_at
+            )
+
+    @callback
+    def _window_timer(self, _now: datetime) -> None:
+        self._window_timer_unsub = None
+        opened, unavailable, last_changed = self._window_states()
+        self._window_open, self._window_unavailable = opened, unavailable
+        if last_changed:
+            self._save()
+        if opened:
+            self._update_windows()
+            return
+        self.hass.async_create_task(
+            self._async_resume_window(), f"{DOMAIN} resume after window"
+        )
+
+    async def async_resume_window_pause(self) -> None:
+        """Skip the post-window delay; an actually open contact can never be bypassed."""
+        opened, unavailable, last_changed = self._window_states()
+        self._window_open, self._window_unavailable = opened, unavailable
+        if last_changed:
+            self._save()
+        if opened:
+            raise HomeAssistantError("Close all window contacts before resuming heating or cooling")
+        if self._window_phase == "delay":
+            await self._async_resume_window()
+
+    async def _async_resume_window(self, *, force: bool = False) -> None:
+        if self._window_open and not force:
+            return
+        restore = dict(self._window_restore or {})
+        self._cancel_window_timer()
+        self._window_phase = None
+        self._window_delay_started = None
+        self._window_resume_at = None
+        self._window_restore = None
+        self._save()
+        self.async_notify_listeners()
+
+        target_mode = restore.get("mode") or self.last_active_mode
+        target_fan = restore.get("fan")
+        if (
+            target_mode != HVACMode.OFF
+            and self.schedule_enabled
+            and self.hold is None
+            and not self.vacation_active()
+            and not self.away
+        ):
+            period = self.active()[2]
+            target_mode = self.effective_period_mode(period.mode) or target_mode
+            target_fan = period.fan or target_fan
+        followers_off = set(restore.get("followers_off") or [])
+        if target_mode and target_mode != HVACMode.OFF:
+            try:
+                await self.async_set_mode(str(target_mode), exclude_followers=followers_off)
+            except HomeAssistantError as err:
+                _LOGGER.warning("Could not restore %s after the window pause: %s", self.source, err)
+        elif target_mode == HVACMode.OFF:
+            if self.virtual_off:
+                await self._async_apply_virtual_off()
+            else:
+                await self._async_set_followers_off(self.off_fallback_temperature)
+        if target_fan and target_mode != HVACMode.OFF:
+            await self.async_set_fan(str(target_fan))
+        if self.desired() is None and target_mode != HVACMode.OFF:
+            heat, cool = _as_float(restore.get("heat")), _as_float(restore.get("cool"))
+            if heat is not None and cool is not None:
+                await self._async_write_once(heat, cool)
+        else:
+            self._request_write()
+        _LOGGER.info("%s: window pause ended", self.entry.title)
+
+    async def _async_apply_window_off(self) -> None:
+        """Keep the main thermostat and every follower off for the window override."""
+        if not self.window_suppressed:
+            return
+        state = self.source_state()
+        if state is not None and state.state not in UNAVAILABLE:
+            if self.native_off():
+                if state.state != HVACMode.OFF:
+                    await self._async_set_source_mode(HVACMode.OFF)
+            elif (fallback := self.off_fallback_temperature) is not None:
+                modes = state.attributes.get(ATTR_HVAC_MODES) or []
+                if state.state != HVACMode.HEAT:
+                    if HVACMode.HEAT not in modes:
+                        _LOGGER.warning("Could not pause %s for an open window: it has no Off or Heat mode", self.source)
+                    else:
+                        self._mode_target = HVACMode.HEAT
+                        self._mode_write = dt_util.utcnow()
+                        self._log_write(self.source, {ATTR_HVAC_MODE: HVACMode.HEAT})
+                        await self.hass.services.async_call(
+                            CLIMATE_DOMAIN,
+                            SERVICE_SET_HVAC_MODE,
+                            {ATTR_ENTITY_ID: self.source, ATTR_HVAC_MODE: HVACMode.HEAT},
+                            blocking=True,
+                        )
+                if not (_same(state.attributes.get(ATTR_TEMPERATURE), fallback) or _rounded(state.attributes.get(ATTR_TEMPERATURE), fallback, state)):
+                    await self._async_send(state, {ATTR_TEMPERATURE: fallback})
+            else:
+                _LOGGER.warning("Could not pause %s for an open window: no Off fallback is configured", self.source)
+        await self._async_set_followers_off(self.off_fallback_temperature)
+
     # ------------------------------------------------------------------ presence
 
     def _someone_home(self) -> bool:
@@ -1452,7 +1770,7 @@ class ComfortController:
     def _early_target(self) -> tuple[Period | None, datetime | None]:
         """The block to start now, and when it's due, or (None, None)."""
         cap = self.early_start_max
-        if cap <= 0 or not self.schedule_enabled or self.hold or self.vacation_active() or self.away or self.virtual_off:
+        if cap <= 0 or not self.schedule_enabled or self.hold or self.vacation_active() or self.away or self.virtual_off or self.window_suppressed:
             return None, None
         if (nxt := self.next_change()) is None:
             return None, None
@@ -1492,15 +1810,28 @@ class ComfortController:
             self.last_active_mode = mode
             self._save()
 
-    async def async_set_mode(self, mode: str) -> None:
+    async def async_set_mode(
+        self, mode: str, *, exclude_followers: set[str] | None = None
+    ) -> None:
         """Mode chosen on our thermostat entity."""
+        if self._window_phase == "open" and mode != HVACMode.OFF:
+            raise HomeAssistantError("Close all window contacts before turning heating or cooling on")
+        if self.window_suppressed and mode == HVACMode.OFF:
+            if self._window_restore is not None:
+                self._window_restore["mode"] = HVACMode.OFF
+                self._save()
+            return
+        if self._window_phase == "delay" and mode != HVACMode.OFF:
+            await self._async_resume_window()
+            if self.proxy_mode() == mode:
+                return
         if not self.cooling_enabled and mode in (HVACMode.COOL, HVACMode.HEAT_COOL):
             raise HomeAssistantError("Cooling is disabled for this Comfort Schedule")
         if mode == HVACMode.OFF:
             self.emulating = False
             if self.native_off():
                 self.virtual_off = False
-                await self._async_set_source_mode(HVACMode.OFF)
+                await self._async_set_source_mode(HVACMode.OFF, exclude_followers)
                 await self._async_set_followers_off(self.off_fallback_temperature)
             elif self.off_fallback_temperature is not None:
                 self._thermostat_setpoints()  # remember what the thermostat has, before the fallback replaces it
@@ -1523,11 +1854,11 @@ class ComfortController:
             self.emulating = True
             self._last_changeover = dt_util.utcnow()
             self.note_mode(HVACMode.HEAT_COOL)
-            await self._async_set_source_mode(self._pick_mode())
+            await self._async_set_source_mode(self._pick_mode(), exclude_followers)
         else:
             self.emulating = False
             self.note_mode(mode)
-            await self._async_set_source_mode(mode)
+            await self._async_set_source_mode(mode, exclude_followers)
         await self._async_leave_virtual_off(restore)
         self._save()
         self._request_write()
@@ -1622,8 +1953,10 @@ class ComfortController:
             except HomeAssistantError as err:
                 _LOGGER.warning("Could not apply the Off fallback to %s: %s", entity_id, err)
 
-    async def _async_set_source_mode(self, mode: str) -> None:
-        await self._async_set_follower_modes(mode)
+    async def _async_set_source_mode(
+        self, mode: str, exclude_followers: set[str] | None = None
+    ) -> None:
+        await self._async_set_follower_modes(mode, exclude_followers)
         state = self.source_state()
         if state is not None and state.state == mode:
             return
@@ -1637,9 +1970,13 @@ class ComfortController:
             blocking=True,
         )
 
-    async def _async_set_follower_modes(self, mode: str) -> None:
+    async def _async_set_follower_modes(
+        self, mode: str, exclude: set[str] | None = None
+    ) -> None:
         """Followers get the main thermostat's actual mode, when they have it."""
         for entity_id in self.followers:
+            if exclude and entity_id in exclude:
+                continue
             state = self.hass.states.get(entity_id)
             if state is None or state.state in UNAVAILABLE or state.state == mode:
                 continue
@@ -1705,7 +2042,7 @@ class ComfortController:
         soon as the room is on the wrong side of the new set point. Returns True if a
         switch was started.
         """
-        if not self.emulating:
+        if not self.emulating or self.window_suppressed:
             return False
         state = self.source_state()
         if state is None or state.state not in (HVACMode.HEAT, HVACMode.COOL):
@@ -1817,6 +2154,8 @@ class ComfortController:
 
         Not during a vacation or Away: a block that turns the system off mustn't do it in an empty house.
         """
+        if self.window_suppressed:
+            return
         if (not period.mode and not period.fan) or self.vacation_active() or self.away:
             self._apply()
             return
@@ -1931,6 +2270,9 @@ class ComfortController:
                 _LOGGER.warning("Could not update %s: %s", entity_id, err)
 
     async def _async_write(self) -> None:
+        if self.window_suppressed:
+            await self._async_apply_window_off()
+            return
         main_off = self.virtual_off or self.proxy_mode() == HVACMode.OFF
         if self.virtual_off:
             # Periodic resync keeps the primary fallback in place, but follower
@@ -2018,6 +2360,15 @@ class ComfortController:
         self.runtime.update(new, self.cooling_enabled)
         if was_running:
             self._save_runtime()
+
+        if self.window_suppressed:
+            # The plan keeps running underneath, but the physical thermostat must stay off.
+            # In particular, do not turn an Off/fallback report into a hold or stop emulation.
+            self.hass.async_create_task(
+                self._async_apply_window_off(), f"{DOMAIN} enforce window pause"
+            )
+            self.async_notify_listeners()
+            return
 
         invalid_heat_only_mode = (
             not self.cooling_enabled and new.state in (HVACMode.COOL, HVACMode.HEAT_COOL)
