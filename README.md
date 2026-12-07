@@ -263,6 +263,9 @@ All of these are in each card's visual editor too.
 | Health | `title` | "HVAC health" | |
 | | `hours` | `3` | Hours shown at first (1 to 24). |
 | | `hide_outdoor` | `false` | |
+| | `hide_normal_status` | `false` | Hide the status strip only while health is Normal; problems, warnings and notices stay visible. |
+| | `hide_filter_status` | `false` | Hide the filter usage and reminder row. |
+| | `hide_explanation` | `false` | Hide the monitoring and notification explanation at the bottom. |
 | Runtime | `title` | "HVAC runtime" | |
 | | `show` | `both` | Or `heat` / `cool`, e.g. for heat-only systems. |
 | | `totals` | `full` | Or `compact` / `hidden`. |

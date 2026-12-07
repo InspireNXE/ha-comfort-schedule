@@ -324,6 +324,9 @@
     hide_suggestions: "Hide schedule suggestions",
     hide_cost: "Hide the cost estimate",
     hide_outdoor: "Hide the outdoor temperature",
+    hide_normal_status: "Hide status when Normal",
+    hide_filter_status: "Hide filter status",
+    hide_explanation: "Hide explanation",
   };
   const FORM_HELP = {
     entity: "A Comfort Schedule thermostat.",
@@ -336,6 +339,9 @@
     show_runtime: "A heating and cooling time row under the schedule status.",
     hide_suggestions: "Suggestions come from manual changes that keep happening. Nothing changes until you apply one.",
     hide_cost: "Shown when a cost per hour is set in the integration's options.",
+    hide_normal_status: "Problems, warnings and notices are still shown.",
+    hide_filter_status: "Hide the filter usage and reminder row.",
+    hide_explanation: "Hide the monitoring rules and notification explanation at the bottom.",
     runtime_style: "Today: time so far today and the 7-day change. Last 7 days: a small bar per day.",
     runtime_show: "Only heating or only cooling, e.g. for a heat-only system.",
     totals: "Compact shows only today's time in each tile.",
@@ -2914,6 +2920,11 @@
           { name: "hours", selector: { number: { min: 1, max: 24, step: 1, mode: "slider", unit_of_measurement: "h" } } },
           toggle("hide_outdoor"),
         ]),
+        section("content", "What to show", "mdi:eye-outline", [
+          toggle("hide_normal_status"),
+          toggle("hide_filter_status"),
+          toggle("hide_explanation"),
+        ]),
       ]);
     }
 
@@ -3306,6 +3317,7 @@
       const slowKinds = Object.keys((a.learning || {}).slowdown || {});
       const warningsOff = rules.warnings === false;
       const notice = health.problem ? "" : slowKinds.length ? "Getting slower" : (a.filter || {}).due ? "Filter due" : "";
+      const normal = !health.problem && !notice && !warningsOff;
       const lead = health.problem
         ? `<ha-icon icon="mdi:alert-circle-outline"></ha-icon>${health.problem === "wrong_way" ? "Wrong way" : "No progress"}`
         : notice
@@ -3334,7 +3346,7 @@
       // Filter: hours since it was changed, against the reminder.
       const flt = a.filter || {};
       let filterRow = "";
-      if (flt.limit > 0) {
+      if (!this._config.hide_filter_status && flt.limit > 0) {
         const pct = Math.max(0, Math.min(100, (flt.hours / flt.limit) * 100));
         const since = flt.since ? new Date(`${flt.since}T00:00`).toLocaleDateString(this._hass?.locale?.language || undefined, { month: "short", day: "numeric" }) : "";
         filterRow = `<div class="flt ${flt.due ? "due" : ""}">
@@ -3357,23 +3369,23 @@
               .map((c) => `<button class="${c === hours ? "on" : ""}" data-action="hours" data-h="${c}" aria-pressed="${c === hours}">${c}h</button>`)
               .join("")}</div>
           </div>
-          <div class="hs ${health.problem ? "bad" : notice ? "notice" : ""}" role="status">
+          ${this._config.hide_normal_status && normal ? "" : `<div class="hs ${health.problem ? "bad" : notice ? "notice" : ""}" role="status">
             <div class="lead">${lead}</div>
             <div class="what">${esc(what)}</div>
             <div class="lim">${esc(limit)}</div>
-          </div>
+          </div>`}
           ${this._chart()}
           ${health.problem && (health.advice || health.message) ? `<div class="detail">${esc(health.advice || health.message)}</div>` : ""}
           ${slow.map((w) => `<div class="detail slow"><ha-icon icon="mdi:speedometer-slow"></ha-icon><span>${esc(w)}</span></div>`).join("")}
           ${filterRow}
-          <div class="rules">
+          ${this._config.hide_explanation ? "" : `<div class="rules">
             ${warningsOff
               ? `<div>Health warnings are turned off in the integration's options. Runs are still shown and tracked.</div>`
               : `<div>${cooling ? `Warns after ${rules.heat_minutes ?? 45} min heating or ${rules.cool_minutes ?? 60} min cooling` : `Warns after ${rules.heat_minutes ?? 45} min heating`} with under ${rules.min_progress ?? 1}${esc(unit)} of progress
               (unless within that of the set point), or ${rules.wrong_way ?? 0.8}${esc(unit)} the wrong way for over 10 min.</div>
             <div>${rules.notify_entity ? `Warnings go to ${esc(rules.notify_entity)} and Settings › Repairs.` : "Warnings appear under Settings › Repairs."}</div>`}
             ${rates.length ? `<div>Lately ${rates.join(", ")}.</div>` : ""}
-          </div>
+          </div>`}
         </ha-card>`
       );
     }

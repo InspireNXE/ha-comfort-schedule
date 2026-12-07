@@ -37,6 +37,7 @@
   <div id="td"></div>
   <div id="tc"></div>
   <div id="h"></div>
+  <div id="hm"></div>
   <div id="r"></div>
   <div id="r2"></div>
   <div id="r3"></div>
@@ -249,6 +250,7 @@
       td: mk('comfort-thermostat-card', 'td', { style: 'dial', name: 'Dial style', mode_layout: 'compact' }),
       tc: mk('comfort-thermostat-card', 'tc', { layout: 'compact', name: 'Compact layout', week_expanded: true, week_position: 'top', show_runtime: true, runtime_style: 'week' }),
       h: mk('comfort-health-card', 'h'),
+      hm: mk('comfort-health-card', 'hm', { title: 'HVAC health · minimal', hide_normal_status: true, hide_filter_status: true, hide_explanation: true }),
       r: mk('comfort-runtime-card', 'r'),
       r2: mk('comfort-runtime-card', 'r2', { title: 'Compact, stacked, 8 weeks', totals: 'compact', chart_style: 'stacked', view: 'week', weeks: 8, hide_compare: true }),
       r3: mk('comfort-runtime-card', 'r3', { title: 'Heating only', show: 'heat', view: 'month', months: 6, hide_view_switch: true }),
