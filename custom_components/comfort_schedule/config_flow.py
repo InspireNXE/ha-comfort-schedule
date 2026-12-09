@@ -25,6 +25,8 @@ from homeassistant.const import (
     ATTR_FRIENDLY_NAME,
     ATTR_TEMPERATURE,
     CONF_NAME,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
     UnitOfTemperature,
 )
 from homeassistant.core import callback
@@ -330,7 +332,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
             return True
         for entity_id in followers if followers is not None else self.config_entry.options.get(CONF_FOLLOWERS) or []:
             state = self.hass.states.get(entity_id)
-            if state is not None and not _has_native_off(state):
+            if state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN) and not _has_native_off(state):
                 return True
         return False
 
