@@ -106,6 +106,20 @@
               "away_cool": "Needed when people or trackers are picked."
             }
           },
+          "windows": {
+            "name": "Windows",
+            "description": "Stop heating and cooling while a window is open, then wait briefly before resuming.",
+            "data": {
+              "window_entities": "Window contacts",
+              "window_delay": "Wait after the last window closes",
+              "window_unavailable_behavior": "When a contact is unavailable"
+            },
+            "data_description": {
+              "window_entities": "Any binary sensor can be used. On means open; Off means closed.",
+              "window_delay": "0 resumes immediately. The pause can always be skipped after every contact is closed.",
+              "window_unavailable_behavior": "Use the saved state, assume closed, or keep HVAC off until the contact reports again."
+            }
+          },
           "energy": {
             "name": "Weather, cost and filter",
             "data": {
@@ -163,7 +177,8 @@
     },
     "error": {
       "away_setpoints": "Set the required away temperature set points to use presence.",
-      "fallback_out_of_range": "The Off fallback must be within the thermostat's temperature range."
+      "fallback_out_of_range": "The Off fallback must be within the thermostat's temperature range.",
+      "window_off_required": "Window contacts need an Off fallback because at least one controlled thermostat has no native Off mode."
     }
   },
   "issues": {
@@ -226,6 +241,10 @@
     "resume_schedule": {
       "name": "Resume schedule",
       "description": "Ends any hold and turns the schedule back on."
+    },
+    "resume_window_pause": {
+      "name": "Resume after window pause",
+      "description": "Skips the delay after all window contacts have closed. It cannot bypass an open window."
     },
     "pause_schedule": {
       "name": "Pause schedule",

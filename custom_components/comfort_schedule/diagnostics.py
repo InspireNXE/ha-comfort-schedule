@@ -8,15 +8,16 @@ from homeassistant.components.diagnostics import REDACTED, async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import ComfortConfigEntry
-from .const import CONF_NOTIFY, CONF_PRESENCE
+from .const import CONF_NOTIFY, CONF_PRESENCE, CONF_WINDOWS
 from .schedule import week_to_json
 
-TO_REDACT = {CONF_PRESENCE, CONF_NOTIFY}
+TO_REDACT = {CONF_PRESENCE, CONF_NOTIFY, CONF_WINDOWS}
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ComfortConfigEntry) -> dict[str, Any]:
     c = entry.runtime_data
     state = c.source_state()
+    window = c.window_info()
     # Whether the house is empty is who is home, too.
     status = REDACTED if c.status() == "away" else c.status()
     desired = c.desired()
@@ -46,6 +47,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Comfort
         "vacation": c.vacation_dict(),
         "early_start": c.early_info(),
         "cold_snap": c.cold_snap_info(),
+        "window": async_redact_data(window, {"contacts", "open_contacts", "unavailable_contacts"}) if window else None,
         "outdoor_temperature": c.outdoor_temp(),
         "health": {**c.health.as_dict(), **c.health.problem_detail},
         "slowdown": c.trend,

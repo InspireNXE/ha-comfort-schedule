@@ -51,6 +51,12 @@ resume_schedule:
       integration: comfort_schedule
       domain: climate
 
+resume_window_pause:
+  target:
+    entity:
+      integration: comfort_schedule
+      domain: climate
+
 pause_schedule:
   target:
     entity:

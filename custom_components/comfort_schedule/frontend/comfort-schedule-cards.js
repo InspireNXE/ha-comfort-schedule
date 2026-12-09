@@ -122,9 +122,8 @@
   const MODE_LABELS = { off: "Off", heat: "Heat", cool: "Cool", heat_cool: "Heat/Cool" };
   const MODE_ICONS = { off: "mdi:power", heat: "mdi:fire", cool: "mdi:snowflake", heat_cool: "mdi:sun-snowflake-variant" };
 
-  // Colors picked per label in the schedule editor (saved with the schedule). Each card sets
-  // this from its thermostat before drawing; labels without one use the keyword defaults.
-  let LABEL_COLORS = {};
+  // Colors picked per label in the schedule editor (saved with the schedule). They stay local
+  // to a card: several thermostats can use the same label with different colors.
   const PALETTE = ["#6A60D6", "#D08A2A", "#8C98A5", "#2E9E6B", "#3A8FB7", "#B2567A", "#C0663A", "#7A9A2E", "#D4537E", "#1D9E75"];
 
   // The mode a "Use current" block runs in: the nearest earlier block (wrapping round the
@@ -144,10 +143,10 @@
   }
 
   // Details popup for one schedule block (schedule card and the thermostat's week strip).
-  function blockInfoHtml(hass, week, d, i, fans) {
+  function blockInfoHtml(hass, week, d, i, fans, colors = {}) {
     const day = week[d], p = day[i];
     const end = i + 1 < day.length ? day[i + 1].start : 1440;
-    return `<div class="ph"><span class="sw" style="background:${labelColor(p.label)}"></span>${esc(p.label)}</div>
+    return `<div class="ph"><span class="sw" style="background:${labelColor(p.label, colors)}"></span>${esc(p.label)}</div>
       <div class="ps">${DAYS[d]} · ${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</div>
       <dl>
         <dt>Heat to</dt><dd style="color:var(--cs-heat-ink)">${fmtTemp(p.heat)}°</dd>
@@ -157,8 +156,8 @@
       </dl>`;
   }
 
-  function labelColor(label) {
-    if (LABEL_COLORS[label]) return LABEL_COLORS[label];
+  function labelColor(label, colors = {}) {
+    if (colors[label]) return colors[label];
     const s = String(label || "").toLowerCase();
     if (s.includes("sleep") || s.includes("night")) return "#6A60D6";
     if (s.includes("wake") || s.includes("morning")) return "#D08A2A";
@@ -325,6 +324,9 @@
     hide_suggestions: "Hide schedule suggestions",
     hide_cost: "Hide the cost estimate",
     hide_outdoor: "Hide the outdoor temperature",
+    hide_normal_status: "Hide status when Normal",
+    hide_filter_status: "Hide filter status",
+    hide_explanation: "Hide explanation",
   };
   const FORM_HELP = {
     entity: "A Comfort Schedule thermostat.",
@@ -337,6 +339,9 @@
     show_runtime: "A heating and cooling time row under the schedule status.",
     hide_suggestions: "Suggestions come from manual changes that keep happening. Nothing changes until you apply one.",
     hide_cost: "Shown when a cost per hour is set in the integration's options.",
+    hide_normal_status: "Problems, warnings and notices are still shown.",
+    hide_filter_status: "Hide the filter usage and reminder row.",
+    hide_explanation: "Hide the monitoring rules and notification explanation at the bottom.",
     runtime_style: "Today: time so far today and the 7-day change. Last 7 days: a small bar per day.",
     runtime_show: "Only heating or only cooling, e.g. for a heat-only system.",
     totals: "Compact shows only today's time in each tile.",
@@ -458,7 +463,7 @@
     // menu's choices and times are out of date, so it closes.
     _popContext(st) {
       const a = st?.attributes || {};
-      return JSON.stringify([st?.state, a.status, a.schedule_enabled, a.hold?.until, a.vacation?.start, a.vacation?.end]);
+      return JSON.stringify([st?.state, a.status, a.schedule_enabled, a.hold?.until, a.vacation?.start, a.vacation?.end, a.window?.phase, a.window?.resume_at]);
     }
 
     // Called after every paint: place the popup under its anchor, kept inside the card,
@@ -514,8 +519,16 @@
 
     setConfig(config) {
       if (!config || !config.entity) throw new Error('Set "entity" to a Comfort Schedule thermostat (climate.…)');
-      this._config = config;
-      if (this._hass) this._st = this._hass.states[config.entity]; // the editor may have picked another entity
+      const previousEntity = this._config?.entity;
+      // Lovelace editors are allowed to reuse and mutate their config object. Keep an instance
+      // copy so one card can never start following a sibling card's selected thermostat.
+      this._config = { ...config };
+      if (previousEntity && previousEntity !== this._config.entity) {
+        this._dropPop();
+        this._msg = "";
+        this._configEntityChanged?.(previousEntity, this._config.entity);
+      }
+      if (this._hass) this._st = this._hass.states[this._config.entity]; // the editor may have picked another entity
       this._render();
     }
 
@@ -647,7 +660,6 @@
         this._paint("", `<ha-card><div class="warn">Entity not found: ${esc(this._config.entity)}</div></ha-card>`);
         return true;
       }
-      LABEL_COLORS = this._labelColors();
       return false;
     }
 
@@ -670,6 +682,10 @@
     // Label colors in effect for this card (the schedule editor overrides this with its draft).
     _labelColors() {
       return this.stateObj.attributes.label_colors || {};
+    }
+
+    _labelColor(label) {
+      return labelColor(label, this._labelColors());
     }
 
     _onAction() {}
@@ -1359,7 +1375,7 @@
           const end = i + 1 < day.length ? day[i + 1].start : 1440;
           const key = `.wk .b[data-d="${d}"][data-i="${i}"]`;
           const open = this._pop && this._pop.key === key;
-          return `<div class="b ${open ? "open" : ""}" style="left:${(p.start / 14.4).toFixed(2)}%;width:${((end - p.start) / 14.4).toFixed(2)}%;--bc:${labelColor(p.label)}"
+          return `<div class="b ${open ? "open" : ""}" style="left:${(p.start / 14.4).toFixed(2)}%;width:${((end - p.start) / 14.4).toFixed(2)}%;--bc:${this._labelColor(p.label)}"
             data-action="info" data-pop="1" data-d="${d}" data-i="${i}" role="button" tabindex="0"
             aria-label="${esc(`${DAYS[d]} ${p.label}, ${fmtMinutes(hass, p.start)} to ${fmtMinutes(hass, end)}`)}"></div>`;
         }).join("");
@@ -1614,7 +1630,7 @@
             <button class="icon-btn sched ${weekOpen ? "on" : ""}" data-action="week" title="${weekOpen ? "Hide the week" : "Show the week"}" aria-expanded="${weekOpen}">
               <ha-icon icon="${a.schedule_enabled ? "mdi:calendar-clock" : "mdi:calendar-remove-outline"}"></ha-icon></button>
             ${this._heading(title, sub ? esc(sub) : "") || "<div></div>"}
-            <button class="icon-btn ${mode === "off" ? "on" : ""}" data-action="power" title="${mode === "off" ? "Turn on" : "Turn off"}" aria-pressed="${mode === "off"}" ${unavailable || (mode !== "off" && !(a.hvac_modes || []).includes("off")) ? "disabled" : ""}>
+            <button class="icon-btn ${mode === "off" ? "on" : ""}" data-action="power" title="${a.status === "window_open" ? "Close every window before turning on" : mode === "off" ? "Turn on" : "Turn off"}" aria-pressed="${mode === "off"}" ${unavailable || a.status === "window_open" || (mode !== "off" && !(a.hvac_modes || []).includes("off")) ? "disabled" : ""}>
               <ha-icon icon="mdi:power"></ha-icon></button>
           </div>
           ${weekOpen && weekTop ? week : ""}
@@ -1645,6 +1661,7 @@
         case "power": return this._call("climate", this.stateObj.state === "off" ? "turn_on" : "turn_off");
         case "sched": return this._call(DOMAIN, a.schedule_enabled ? "pause_schedule" : "resume_schedule");
         case "resume": return this._call(DOMAIN, "resume_schedule");
+        case "window-resume": return this._call(DOMAIN, "resume_window_pause");
         case "rt": return this._togglePop(".rtrow", this._runtimePop(a, "totals"));
         case "tstep": {
           const side = el.dataset.side;
@@ -1663,7 +1680,7 @@
         case "info": {
           const d = Number(el.dataset.d), i = Number(el.dataset.i);
           if (!Array.isArray(a.schedule) || !a.schedule[d] || !a.schedule[d][i]) return undefined;
-          return this._togglePop(`.wk .b[data-d="${d}"][data-i="${i}"]`, blockInfoHtml(this._hass, a.schedule, d, i, a.fan_modes));
+          return this._togglePop(`.wk .b[data-d="${d}"][data-i="${i}"]`, blockInfoHtml(this._hass, a.schedule, d, i, a.fan_modes, this._labelColors()));
         }
         case "mode-menu": {
           const mode = this.stateObj.state;
@@ -1756,7 +1773,7 @@
       const hass = this._hass;
       const range = (heat, cool) => cool === undefined || cool === null ? `${fmtTemp(heat)}°` : `${fmtTemp(heat)}–${fmtTemp(cool)}°`;
       const who = (period) =>
-        `<div class="who" style="--bc:${labelColor(period.label)}"><span class="sw"></span><span class="lbl" title="${esc(period.label)}">${esc(period.label)}</span></div><div class="rng">${range(period.heat, period.cool)}</div>`;
+        `<div class="who" style="--bc:${this._labelColor(period.label)}"><span class="sw"></span><span class="lbl" title="${esc(period.label)}">${esc(period.label)}</span></div><div class="rng">${range(period.heat, period.cool)}</div>`;
       const p = a.period || {};
       // Right column for Hold and Paused: a button showing what Resume returns to.
       const resume = `<button class="resume" data-action="resume" title="Resume the schedule">
@@ -1774,6 +1791,24 @@
       };
 
       const vac = a.vacation;
+      const win = a.window;
+      if (a.status === "window_open" && win) {
+        const names = (win.open_contacts || []).map((id) => hass.states[id]?.attributes?.friendly_name || id);
+        const text = names.length ? names.join(", ") : "Window contact";
+        return `<div class="st follow hold window">
+          ${lead("Window open", "mdi:window-open", esc(text))}
+          <div class="mid">heating and cooling paused</div>
+          <div class="next"><div class="cap">Resume</div><div class="who"><span class="lbl">Close all windows</span></div></div></div>`;
+      }
+      if (a.status === "window_delay" && win) {
+        const untilText = win.resume_at ? `at ${fmtWhen(hass, win.resume_at)}` : "soon";
+        const bar = win.delay_started && win.resume_at ? progress(win.delay_started, win.resume_at, "var(--cs-accent)") : "";
+        return `<div class="st follow hold window">
+          ${lead("Airing pause", "mdi:window-closed", "All windows closed")}
+          <div class="mid"><span>resumes ${esc(untilText)}</span>${bar}</div>
+          <button class="resume" data-action="window-resume" title="Resume heating or cooling now">
+            <span class="cap">Resume now</span>${p.label ? who(p) : `<div class="who"><span class="lbl">Current plan</span></div>`}</button></div>`;
+      }
       if (a.status === "vacation" && vac && !this._pending) {
         const untilText = `until ${fmtWhenFar(hass, vac.end)}`;
         return `<div class="st follow hold vacation">
@@ -1834,7 +1869,7 @@
         return `<div class="st follow early">
           <div class="now"><div class="cap">Starting early</div>${who(nxt)}</div>
           <div class="mid">${untilBtn("plan-menu", `ready by ${fmtWhen(hass, a.next_change)}`, `Ready by ${fmtWhen(hass, a.next_change)}. Vacation or pause`)}
-            <div class="bar" style="--bc:${labelColor(nxt.label)}"><i style="width:100%"></i></div></div>
+            <div class="bar" style="--bc:${this._labelColor(nxt.label)}"><i style="width:100%"></i></div></div>
           <div class="next"><div class="cap">Instead of</div>${who(p)}</div></div>`;
       }
       let pct = 0;
@@ -1849,7 +1884,7 @@
       return `<div class="st follow">
         <div class="now"><div class="cap">Now</div>${who(p)}</div>
         <div class="mid">${untilBtn("plan-menu", untilText, `${untilText}. Vacation or pause`)}
-          <div class="bar" style="--bc:${labelColor(p.label)}"><i style="width:${pct.toFixed(1)}%"></i></div></div>
+          <div class="bar" style="--bc:${this._labelColor(p.label)}"><i style="width:${pct.toFixed(1)}%"></i></div></div>
         ${nextCol}
       </div>`;
     }
@@ -2302,6 +2337,19 @@
       return 9;
     }
 
+    // Some dashboard containers reuse a card element when their config changes. None of the
+    // editing state from thermostat A may survive when that element is assigned thermostat B.
+    _configEntityChanged() {
+      this._draft = null;
+      this._draftColors = null;
+      this._editing = false;
+      this._sel = null;
+      this._copyScope = "block";
+      this._pendingNote = "";
+      this._dirty = false;
+      this._gripping = false;
+    }
+
     // ---------------------------------------------------------------- dragging block edges
 
     // Edit mode: drag the selected block's edge to move the boundary with its neighbour.
@@ -2475,7 +2523,7 @@
               const end = i + 1 < day.length ? day[i + 1].start : 1440;
               const len = end - p.start;
               const sel = editing && this._sel.d === d && this._sel.i === i;
-              const color = labelColor(p.label);
+              const color = this._labelColor(p.label);
               // Small icons for blocks that switch the mode or fan when they start.
               const icons = [
                 p.mode && p.mode !== "off" ? `<ha-icon icon="${MODE_ICONS[p.mode]}"></ha-icon>` : "", // "Off" says it already
@@ -2552,7 +2600,7 @@
 
       const editor = `<div class="editor">
         <div class="ehead">
-          <div class="title"><span class="swatch" style="--bc:${labelColor(p.label)}"></span>${DAYS[d]} · ${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</div>
+          <div class="title"><span class="swatch" style="--bc:${this._labelColor(p.label)}"></span>${DAYS[d]} · ${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</div>
           <div class="actions">
             <button class="btn" data-action="split" ${end - p.start < STEP_MIN * 2 ? "disabled" : ""}>Split</button>
             <button class="btn" data-action="delete" ${day.length < 2 ? "disabled" : ""}>Delete</button>
@@ -2684,7 +2732,7 @@
         case "info": {
           // Read-only view: tap a block for its details (hover tooltips don't exist on phones).
           const bd = Number(el.dataset.d), bi = Number(el.dataset.i);
-          const html = blockInfoHtml(this._hass, this._week(), bd, bi, this.stateObj.attributes.fan_modes);
+          const html = blockInfoHtml(this._hass, this._week(), bd, bi, this.stateObj.attributes.fan_modes, this._labelColors());
           return this._togglePop(`.blk[data-d="${bd}"][data-i="${bi}"]`, html);
         }
         case "edit":
@@ -2920,6 +2968,11 @@
           { name: "hours", selector: { number: { min: 1, max: 24, step: 1, mode: "slider", unit_of_measurement: "h" } } },
           grid([toggle("hide_outdoor"), toggle("hide_legend")]),
         ]),
+        section("content", "What to show", "mdi:eye-outline", [
+          toggle("hide_normal_status"),
+          toggle("hide_filter_status"),
+          toggle("hide_explanation"),
+        ]),
       ]);
     }
 
@@ -2930,10 +2983,18 @@
 
     setConfig(config) {
       const old = this._config;
+      const entityChanged = old && old.entity !== config?.entity;
+      if (entityChanged) {
+        this._hist = null;
+        this._histErr = "";
+        this._hours = null;
+        this._srcUpdated = null;
+        this._fetchedAt = 0;
+        this._loading = false;
+      }
       super.setConfig(config);
       if (old && ["entity", "hours", "hide_outdoor"].some((k) => old[k] !== config[k])) {
         // Changed in the card editor: load the new window now, not at the next refresh.
-        if (old.entity !== config.entity) this._hist = null;
         this._hours = null;
         this._loading = !!this._hist;
         this._fetchedAt = 0;
@@ -3090,7 +3151,7 @@
           ${cool !== null ? `<dt>Cool to</dt><dd style="color:var(--cs-cool-ink)">${fmtTemp(cool)}°</dd>` : ""}
           <dt>Thermostat</dt><dd>${esc(MODE_LABELS[p.s] || p.s || "–")}</dd>
           <dt>Doing</dt><dd>${esc(doing)}</dd>
-          ${block ? `<dt>Schedule</dt><dd><span class="sw" style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;background:${labelColor(block.label)}"></span>${esc(block.label)}</dd>` : ""}
+          ${block ? `<dt>Schedule</dt><dd><span class="sw" style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;background:${this._labelColor(block.label)}"></span>${esc(block.label)}</dd>` : ""}
         </dl>`;
     }
 
@@ -3120,15 +3181,19 @@
 
     async _fetch(source) {
       this._fetching = true;
+      const entity = this._config.entity;
       const hours = this._hoursNow();
+      const outdoorId = this._outdoorId();
       const end = new Date();
       const start = new Date(end.getTime() - hours * 3600e3);
+      let nextHist = null;
+      let nextError = "";
       try {
         const res = await this._hass.callWS({
           type: "history/history_during_period",
           start_time: start.toISOString(),
           end_time: end.toISOString(),
-          entity_ids: [source, ...(this._outdoorId() ? [this._outdoorId()] : [])],
+          entity_ids: [source, ...(outdoorId ? [outdoorId] : [])],
           minimal_response: false,
           no_attributes: false,
           significant_changes_only: false,
@@ -3149,19 +3214,26 @@
             target: num(attrs.temperature),
           });
         }
-        const out = this._outdoorId();
-        const outdoor = out ? this._outdoorPts(res && res[out], start.getTime(), out.startsWith("weather.")) : [];
-        this._hist = { start: start.getTime(), end: end.getTime(), pts, outdoor };
-        this._histErr = "";
+        const outdoor = outdoorId ? this._outdoorPts(res && res[outdoorId], start.getTime(), outdoorId.startsWith("weather.")) : [];
+        nextHist = { entity, source, start: start.getTime(), end: end.getTime(), pts, outdoor };
       } catch (err) {
-        this._histErr = err?.message || String(err);
+        nextError = err?.message || String(err);
       }
       this._fetching = false;
       const wanted = this.stateObj?.attributes?.source_entity;
-      if (wanted && (hours !== this._hoursNow() || wanted !== source)) {
-        // Another timeframe (or entity) was picked while this one loaded: fetch that instead.
-        this._fetch(wanted);
+      const requestChanged = entity !== this._config.entity || hours !== this._hoursNow() || wanted !== source || outdoorId !== this._outdoorId();
+      if (requestChanged) {
+        // Another timeframe or entity was picked while this one loaded. Discard the old result
+        // completely, so thermostat A is never painted in thermostat B's card while B loads.
+        if (wanted) this._fetch(wanted);
+        else this._loading = false;
         return;
+      }
+      if (nextHist) {
+        this._hist = nextHist;
+        this._histErr = "";
+      } else {
+        this._histErr = nextError;
       }
       this._loading = false;
       this._fetchedAt = Date.now();
@@ -3171,6 +3243,10 @@
     _chart() {
       const h = this._hist;
       this._drawn = null; // what the legend lists; set once something is drawn
+      const source = this.stateObj?.attributes?.source_entity;
+      if (h && (h.entity !== this._config.entity || h.source !== source)) {
+        return this._chartBox(`<div class="empty">Loading history…</div>`);
+      }
       if (!h || !h.pts.length) return this._chartBox(`<div class="empty">${esc(this._histErr || "Loading history…")}</div>`);
       const hass = this._hass;
       // Card content width (host width minus ha-card's 16px padding on each side).
@@ -3222,7 +3298,7 @@
       const bandY = H - B + 4;
       this._scheduleBand(h.start, h.end).forEach((seg) => {
         const x0 = x(seg.t0), x1 = x(seg.t1), w = Math.max(0, x1 - x0 - 2);
-        const color = labelColor(seg.label);
+        const color = this._labelColor(seg.label);
         s += `<rect x="${(x0 + 1).toFixed(1)}" y="${bandY}" width="${w.toFixed(1)}" height="${BAND}" rx="3" style="fill:color-mix(in srgb, ${color} 45%, var(--cs-bg))"><title>${esc(seg.label)}</title></rect>`;
         if (w > seg.label.length * 5.6 + 12) s += `<text class="bl" x="${(x0 + 7).toFixed(1)}" y="${bandY + 11.5}">${esc(seg.label)}</text>`;
       });
@@ -3324,6 +3400,7 @@
       const slowKinds = Object.keys((a.learning || {}).slowdown || {});
       const warningsOff = rules.warnings === false;
       const notice = health.problem ? "" : slowKinds.length ? "Getting slower" : (a.filter || {}).due ? "Filter due" : "";
+      const normal = !health.problem && !notice && !warningsOff;
       const lead = health.problem
         ? `<ha-icon icon="mdi:alert-circle-outline"></ha-icon>${health.problem === "wrong_way" ? "Wrong way" : "No progress"}`
         : notice
@@ -3352,7 +3429,7 @@
       // Filter: hours since it was changed, against the reminder.
       const flt = a.filter || {};
       let filterRow = "";
-      if (flt.limit > 0) {
+      if (!this._config.hide_filter_status && flt.limit > 0) {
         const pct = Math.max(0, Math.min(100, (flt.hours / flt.limit) * 100));
         const since = flt.since ? new Date(`${flt.since}T00:00`).toLocaleDateString(this._hass?.locale?.language || undefined, { month: "short", day: "numeric" }) : "";
         filterRow = `<div class="flt ${flt.due ? "due" : ""}">
@@ -3376,24 +3453,24 @@
               .map((c) => `<button class="${c === hours ? "on" : ""}" data-action="hours" data-h="${c}" aria-pressed="${c === hours}">${c}h</button>`)
               .join("")}</div>
           </div>
-          <div class="hs ${health.problem ? "bad" : notice ? "notice" : ""}" role="status">
+          ${this._config.hide_normal_status && normal ? "" : `<div class="hs ${health.problem ? "bad" : notice ? "notice" : ""}" role="status">
             <div class="lead">${lead}</div>
             <div class="what">${esc(what)}</div>
             <div class="lim">${esc(limit)}</div>
-          </div>
+          </div>`}
           ${this._legend()}
           ${chart}
           ${health.problem && (health.advice || health.message) ? `<div class="detail">${esc(health.advice || health.message)}</div>` : ""}
           ${slow.map((w) => `<div class="detail slow"><ha-icon icon="mdi:speedometer-slow"></ha-icon><span>${esc(w)}</span></div>`).join("")}
           ${filterRow}
-          <div class="rules">
+          ${this._config.hide_explanation ? "" : `<div class="rules">
             ${warningsOff
               ? `<div>Health warnings are turned off in the integration's options. Runs are still shown and tracked.</div>`
               : `<div>${cooling ? `Warns after ${rules.heat_minutes ?? 45} min heating or ${rules.cool_minutes ?? 60} min cooling` : `Warns after ${rules.heat_minutes ?? 45} min heating`} with under ${rules.min_progress ?? 1}${esc(unit)} of progress
               (unless within that of the set point), or ${rules.wrong_way ?? 0.8}${esc(unit)} the wrong way for over 10 min.</div>
             <div>${rules.notify_entity ? `Warnings go to ${esc(rules.notify_entity)} and Settings › Repairs.` : "Warnings appear under Settings › Repairs."}</div>`}
             ${rates.length ? `<div>Lately ${rates.join(", ")}.</div>` : ""}
-          </div>
+          </div>`}
         </ha-card>`
       );
     }

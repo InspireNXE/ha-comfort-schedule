@@ -79,6 +79,9 @@ from .const import (
     CONF_SUGGESTIONS,
     CONF_TREND_DROP,
     CONF_WRONG_WAY,
+    CONF_WINDOWS,
+    CONF_WINDOW_DELAY,
+    CONF_WINDOW_UNAVAILABLE,
     DEFAULT_AWAY_DELAY,
     DEFAULT_CHANGEOVER_MARGIN,
     DEFAULT_CHANGEOVER_MINUTES,
@@ -91,9 +94,13 @@ from .const import (
     DEFAULT_MIN_PROGRESS,
     DEFAULT_TREND_DROP,
     DEFAULT_WRONG_WAY,
+    DEFAULT_WINDOW_DELAY,
     DOMAIN,
     DEGREE_DAY_BASE,
     SIMILAR_WEATHER,
+    WINDOW_CLOSED,
+    WINDOW_LAST_KNOWN,
+    WINDOW_OPEN,
 )
 from .schedule import default_week, guard, unit_defaults, week_to_json
 
@@ -102,6 +109,12 @@ HOLD_OPTIONS = [
     SelectOptionDict(value="120", label="2 hours"),
     SelectOptionDict(value="240", label="4 hours"),
     SelectOptionDict(value="indefinite", label="Until I resume the schedule"),
+]
+
+WINDOW_UNAVAILABLE_OPTIONS = [
+    SelectOptionDict(value=WINDOW_LAST_KNOWN, label="Use the last known state"),
+    SelectOptionDict(value=WINDOW_CLOSED, label="Treat as closed"),
+    SelectOptionDict(value=WINDOW_OPEN, label="Treat as open"),
 ]
 
 
@@ -280,7 +293,7 @@ class ComfortScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 # Options are grouped into sections on the form but saved flat, so older entries keep working.
-SECTIONS = ("health", "heat_cool", "presence", "energy", "learning", "thermostats")
+SECTIONS = ("health", "heat_cool", "presence", "windows", "energy", "learning", "thermostats")
 
 COOLING_OPTIONS = {
     CONF_DEADBAND,
@@ -313,11 +326,11 @@ def flatten(user_input: dict[str, Any]) -> dict[str, Any]:
 class ComfortScheduleOptionsFlow(OptionsFlow):
     """Deadband, notifications, holds, health, Heat/Cool, presence, energy, learning, more thermostats."""
 
-    def _fallback_shown(self) -> bool:
+    def _fallback_shown(self, followers: list[str] | None = None) -> bool:
         """The Off fallback field is offered when the main thermostat or a follower has no native Off."""
         if not _has_native_off(self.hass.states.get(self.config_entry.data.get(CONF_CLIMATE))):
             return True
-        for entity_id in self.config_entry.options.get(CONF_FOLLOWERS) or []:
+        for entity_id in followers if followers is not None else self.config_entry.options.get(CONF_FOLLOWERS) or []:
             state = self.hass.states.get(entity_id)
             if state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN) and not _has_native_off(state):
                 return True
@@ -334,7 +347,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                     if key not in data and key in self.config_entry.options:
                         data[key] = self.config_entry.options[key]
             source_state = self.hass.states.get(self.config_entry.data.get(CONF_CLIMATE))
-            fallback_shown = self._fallback_shown()
+            fallback_shown = self._fallback_shown(list(data.get(CONF_FOLLOWERS) or []))
             if (
                 not fallback_shown
                 and CONF_OFF_FALLBACK not in data
@@ -348,6 +361,8 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                 high = _float(source_state.attributes.get(ATTR_MAX_TEMP), high)
             if fallback_shown and fallback is not None and not _valid_number_between(fallback, low, high):
                 errors[CONF_OFF_FALLBACK] = "fallback_out_of_range"
+            elif data.get(CONF_WINDOWS) and fallback_shown and fallback is None:
+                errors[CONF_OFF_FALLBACK] = "window_off_required"
             elif data.get(CONF_PRESENCE) and (
                 data.get(CONF_AWAY_HEAT) is None or (cooling and data.get(CONF_AWAY_COOL) is None)
             ):
@@ -383,7 +398,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                 req(CONF_COOLING_ENABLED, True): BooleanSelector(),
                 **(
                     {opt(CONF_OFF_FALLBACK): _degrees(unit, source_low, source_high, 0.5)}
-                    if self._fallback_shown() else {}
+                    if self._fallback_shown(list(opts.get(CONF_FOLLOWERS) or [])) else {}
                 ),
                 **({
                     req(CONF_DEADBAND, unit_defaults(unit)[4]): _degrees(unit, 0.5, 10, 0.5)
@@ -419,6 +434,20 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                         opt(CONF_AWAY_HEAT): _degrees(unit, low, high, 0.5),
                         **({opt(CONF_AWAY_COOL): _degrees(unit, low, high, 0.5)} if cooling else {}),
                         req(CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY): _number(0, 240, 5, "min"),
+                    }
+                ),
+                vol.Required("windows"): group(
+                    {
+                        opt(CONF_WINDOWS): EntitySelector(
+                            EntitySelectorConfig(domain="binary_sensor", multiple=True)
+                        ),
+                        req(CONF_WINDOW_DELAY, DEFAULT_WINDOW_DELAY): _number(0, 30, 0.5, "min"),
+                        req(CONF_WINDOW_UNAVAILABLE, WINDOW_LAST_KNOWN): SelectSelector(
+                            SelectSelectorConfig(
+                                options=WINDOW_UNAVAILABLE_OPTIONS,
+                                mode=SelectSelectorMode.DROPDOWN,
+                            )
+                        ),
                     }
                 ),
                 vol.Required("energy"): group(

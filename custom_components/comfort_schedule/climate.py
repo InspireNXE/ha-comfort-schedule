@@ -33,7 +33,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -54,6 +54,7 @@ from .const import (
     SERVICE_FILTER_CHANGED,
     SERVICE_PAUSE,
     SERVICE_RESUME,
+    SERVICE_RESUME_WINDOW,
     SERVICE_SET_HOLD,
     SERVICE_SET_SCHEDULE,
     SERVICE_SET_VACATION,
@@ -98,6 +99,9 @@ async def async_setup_entry(
         "async_service_set_hold",
     )
     platform.async_register_entity_service(SERVICE_RESUME, {}, "async_service_resume")
+    platform.async_register_entity_service(
+        SERVICE_RESUME_WINDOW, {}, "async_service_resume_window"
+    )
     platform.async_register_entity_service(SERVICE_PAUSE, {}, "async_service_pause")
     platform.async_register_entity_service(
         SERVICE_SET_VACATION,
@@ -130,6 +134,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
             "schedule", "period", "next_period", "hold", "health", "health_rules", "source_entity",
             "runtime", "label_colors", "vacation", "suggestions", "learning", "costs", "filter",
             "early_start", "followers", "outdoor_entity",
+            "window",
         }
     )
 
@@ -197,6 +202,8 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
 
     @property
     def hvac_action(self) -> HVACAction | None:
+        if self.controller.window_suppressed:
+            return HVACAction.OFF
         try:
             action = HVACAction(self._attrs.get(ATTR_HVAC_ACTION))
             return None if action == HVACAction.COOLING and not self.controller.cooling_enabled else action
@@ -290,6 +297,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
             "outdoor_entity": c.outdoor_entity,
             "outdoor_temperature": c.outdoor_temp(),
             "followers": c.followers,
+            "window": c.window_info(),
             "costs": c.costs,
             "filter": {
                 "hours": c.filter_used_hours(),
@@ -408,6 +416,10 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         await self.controller.async_set_mode(hvac_mode)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
+        if self.controller.window_suppressed:
+            # Kept for when the window pause ends; the thermostat stays off until then.
+            await self.controller.async_set_fan(fan_mode)
+            return
         await self.hass.services.async_call(
             CLIMATE_DOMAIN,
             SERVICE_SET_FAN_MODE,
@@ -457,6 +469,12 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
 
     async def async_service_resume(self) -> None:
         await self.controller.async_resume()
+
+    async def async_service_resume_window(self) -> None:
+        try:
+            await self.controller.async_resume_window_pause()
+        except HomeAssistantError as err:
+            raise ServiceValidationError(str(err)) from err
 
     async def async_service_pause(self) -> None:
         await self.controller.async_pause()

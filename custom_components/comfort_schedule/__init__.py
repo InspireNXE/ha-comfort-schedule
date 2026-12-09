@@ -48,6 +48,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ComfortConfigEntry) -> b
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ComfortConfigEntry) -> bool:
+    # A reload starts the replacement controller immediately after unloading. Await the save
+    # so it cannot read the previous file before the window phase/plan state reaches storage.
+    await entry.runtime_data.async_save_now()
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
         # Raised again on the next start if they still apply; a disabled entry shouldn't leave them.
