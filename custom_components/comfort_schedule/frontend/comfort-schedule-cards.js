@@ -3081,6 +3081,41 @@
       return pts;
     }
 
+    // Outdoor points to draw. A whole-degree sensor that flips 8, 9, 8, 9 … every few minutes
+    // would draw as a comb, so each point is averaged with the points within 15 minutes of it
+    // (weighted by how long each value held), then kept to about one point per 2px. A point
+    // with no other within 15 minutes keeps its value, so ordinary histories draw as before.
+    // The last point is at `end`: the average of the last 15 minutes, or the last value.
+    _outdoorLine(pts, end, msPerPx) {
+      const n = pts.length, half = Math.max(15 * 60e3, 2 * msPerPx), step = 2 * msPerPx;
+      const until = (j) => (j + 1 < n ? pts[j + 1].t : end);
+      let lo = 0, hi = -1;
+      const at = (t) => { // called with t increasing
+        while (lo < n && pts[lo].t <= t - half) lo++;
+        while (hi + 1 < n && pts[hi + 1].t < t + half) hi++;
+        let sw = 0, sv = 0;
+        for (let j = lo; j <= hi; j++) {
+          const w = Math.max(1, Math.min(until(j), t + half) - pts[j].t);
+          sw += w;
+          sv += w * pts[j].v;
+        }
+        return sw ? sv / sw : pts[n - 1].v;
+      };
+      const line = [];
+      let bucket = null, k = 0, st = 0, sv = 0;
+      for (const p of pts) {
+        const b = Math.floor(p.t / step);
+        if (b !== bucket && k) { line.push({ t: st / k, v: sv / k }); k = st = sv = 0; }
+        bucket = b;
+        st += p.t;
+        sv += at(p.t);
+        k++;
+      }
+      if (k) line.push({ t: st / k, v: sv / k });
+      line.push({ t: end, v: at(end) });
+      return line;
+    }
+
     // Tap the chart: what was happening at that moment. Tapping elsewhere on the chart moves
     // the marker; tapping outside it closes the details. Keyboard: Enter opens at the latest
     // point, arrow keys step through time. `peek`: a mouse pointing at the chart, without a click.
@@ -3323,8 +3358,8 @@
         let oMin = Math.floor(Math.min(...ov) - 1), oMax = Math.ceil(Math.max(...ov) + 1);
         if (oMax - oMin < 6) { const mid = (oMax + oMin) / 2; oMin = Math.floor(mid - 3); oMax = Math.ceil(mid + 3); }
         const oy = (v) => T + ((oMax - v) / (oMax - oMin)) * (H - T - B);
-        let d = outdoor.map((p, k) => `${k ? "L" : "M"}${x(p.t).toFixed(1)},${oy(p.v).toFixed(1)}`).join("");
-        d += `L${x(h.end).toFixed(1)},${oy(outdoor[outdoor.length - 1].v).toFixed(1)}`;
+        const line = this._outdoorLine(outdoor, h.end, (h.end - h.start) / (W - L - R));
+        const d = line.map((p, k) => `${k ? "L" : "M"}${x(p.t).toFixed(1)},${oy(p.v).toFixed(1)}`).join("");
         s += `<path class="out" d="${d}" fill="none" stroke="var(--cs-muted)" stroke-width="1.5" stroke-dasharray="1 3" stroke-linecap="round"/>`;
         s += `<text class="ol" x="${W - R + 6}" y="${T + 8}">${oMax}°</text><text class="ol" x="${W - R + 6}" y="${H - B - 2}">${oMin}°</text>`;
         // The scale's label carries a sample of the line it's for (the legend covers the left-hand scale).

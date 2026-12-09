@@ -30,6 +30,7 @@
   <span>Theme <button data-theme="dark" class="on">Dark</button><button data-theme="light">Light</button></span>
   <span>State <button data-state="follow" class="on">Following</button><button data-state="hold">Hold</button><button data-state="paused">Paused</button><button data-state="windowopen">Window open</button><button data-state="windowdelay">Window pause</button><button data-state="problem">Problem</button><button data-state="vacation">Vacation</button><button data-state="away">Away</button><button data-state="early">Early start</button><button data-state="slow">Slowdown</button><button data-state="heatonly">Heating only</button><button data-state="offblock">Off block, heat only</button></span>
   <span>Fail <button data-fail="service">Service calls</button><button data-fail="ws">History</button></span>
+  <span>Outdoor <button data-outdoor="normal" class="on">Normal</button><button data-outdoor="flap">Whole degrees, flapping</button></span>
 </div>
 <div id="errors"></div>
 <div class="grid">
@@ -108,6 +109,15 @@
   // Outdoor temperature: a cold afternoon getting colder.
   const outdoorHist = [];
   for (let m = 180; m >= 0; m -= 15) outdoorHist.push({ s: String(Math.round((38 - (180 - m) * 0.03) * 10) / 10), lu: (now - m * 60e3) / 1000 });
+  // A whole-degree sensor flipping between 8 and 9 every 2 minutes for a day (about 700 changes).
+  const flapHist = [];
+  for (let m = 24 * 60; m >= 0; m -= 2) flapHist.push({ s: String(8 + ((m / 2) % 2)), lu: (now - m * 60e3) / 1000 });
+  let outdoorMode = 'normal';
+  // Like HA's history: the state at the start of the window, then the changes after it.
+  const since = (rows, start) => {
+    const t = start / 1000, k = rows.findIndex((r) => r.lu > t);
+    return k < 0 ? rows.slice(-1) : rows.slice(Math.max(0, k - 1));
+  };
 
   // Runtime: a year of made-up daily totals, bucketed the way runtime.py does it.
   function runtime() {
@@ -207,10 +217,11 @@
       document.title = 'calls:' + calls.length;
       return fail.service ? Promise.reject(new Error('Service call failed')) : Promise.resolve();
     },
-    callWS: async () => {
+    callWS: async (msg) => {
       wsCalls++;
       if (fail.ws) throw new Error('History request failed');
-      return { 'climate.living_room_thermostat': hist, 'sensor.outdoor_temperature': outdoorHist };
+      const out = outdoorMode === 'flap' ? since(flapHist, Date.parse(msg.start_time)) : outdoorHist;
+      return { 'climate.living_room_thermostat': hist, 'sensor.outdoor_temperature': out };
     },
   };
   const setState = (name) => {
@@ -242,6 +253,11 @@
       Object.values(window.cards || {}).forEach((c) => { c.hass = { ...hass }; });
     }
     if (b.dataset.state) setState(b.dataset.state);
+    if (b.dataset.outdoor) {
+      outdoorMode = b.dataset.outdoor;
+      window.cards.h._fetchedAt = 0; // fetch the history again on the next update
+      window.cards.h.hass = { ...hass };
+    }
   });
   window.early = !!customElements.get('comfort-thermostat-card');
   window.ready = customElements.whenDefined('comfort-runtime-card').then(() => {
