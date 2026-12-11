@@ -34,6 +34,7 @@ from homeassistant.const import (
     ATTR_TEMPERATURE,
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
+    UnitOfTemperature,
 )
 from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -148,13 +149,22 @@ def _check_numbers(heat: Any, cool: Any) -> tuple[float, float]:
     return heat, cool
 
 
-def _rounded(reported: Any, sent: float, state: State) -> bool:
-    """True if `reported` is `sent` rounded to the thermostat's step (less than one step off)."""
+def _rounded(reported: Any, sent: float, state: State, unit: str) -> bool:
+    """True if `reported` is `sent` as the thermostat stored it.
+
+    Rounded to its step (less than one step off: 68.5 shows as 69), or, in °F, kept in half
+    degrees Celsius the way many heat pumps keep it: 71 is stored as 21.5 °C and shows as 70.5.
+    """
     step = _as_float(state.attributes.get(ATTR_TARGET_TEMP_STEP)) or 1.0
-    try:
-        return abs(float(reported) - sent) < step - 0.01
-    except (TypeError, ValueError):
+    value = _as_float(reported)
+    if value is None:
         return False
+    if abs(value - sent) < step - 0.01:
+        return True
+    if unit != UnitOfTemperature.FAHRENHEIT:
+        return False
+    stored = round((sent - 32) / 1.8 * 2) / 2
+    return _same(value, round((stored * 1.8 + 32) / step) * step)
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -1567,7 +1577,7 @@ class ComfortController:
                             {ATTR_ENTITY_ID: self.source, ATTR_HVAC_MODE: HVACMode.HEAT},
                             blocking=True,
                         )
-                if not (_same(state.attributes.get(ATTR_TEMPERATURE), fallback) or _rounded(state.attributes.get(ATTR_TEMPERATURE), fallback, state)):
+                if not (_same(state.attributes.get(ATTR_TEMPERATURE), fallback) or _rounded(state.attributes.get(ATTR_TEMPERATURE), fallback, state, self._unit())):
                     await self._async_send(state, {ATTR_TEMPERATURE: fallback})
             else:
                 _LOGGER.warning("Could not pause %s for an open window: no Off fallback is configured", self.source)
@@ -1899,7 +1909,7 @@ class ComfortController:
                 )
             reported = state.attributes.get(ATTR_TEMPERATURE)
             # A thermostat that rounds (45.5 shows as 46) is at the fallback: don't resend forever.
-            if not (_same(reported, fallback) or _rounded(reported, fallback, state)):
+            if not (_same(reported, fallback) or _rounded(reported, fallback, state, self._unit())):
                 await self._async_send(state, {ATTR_TEMPERATURE: fallback})
         if sync_followers:
             await self._async_set_followers_off(fallback)
@@ -2467,8 +2477,8 @@ class ComfortController:
                 continue
             if key in self._expected and _same(after, self._expected[key]):
                 continue
-            if in_grace and key in self._expected and _rounded(after, self._expected[key], new):
-                # Our write, rounded to the thermostat's step (68.5 shows as 69).
+            if in_grace and key in self._expected and _rounded(after, self._expected[key], new, self._unit()):
+                # Our write, as the thermostat stored it (68.5 shows as 69; 71 as 70.5 in half °C).
                 continue
             if in_grace and key in self._before_write and _same(after, self._before_write[key]):
                 # A late report of the value from before our write, not a person at the wall.

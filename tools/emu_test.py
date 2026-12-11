@@ -903,6 +903,18 @@ async def run_features():
     check("thermostat rounding 68.5 to 69 isn't a hold", c.hold is None and temp_of(hass) == 69, (c.hold, temp_of(hass)))
     hass.services.async_call = orig
 
+    # A heat pump that keeps half degrees Celsius stores 71 as 21.5 °C and reports 70.5 a few
+    # seconds after taking 71: still our write. A person changing it right after still holds.
+    at(2026, 9, 23, 12)
+    hass, c, _ = await feature_make(schedule=[{"start": 0, "heat": 68, "cool": 74, "label": "Home"},
+                                              {"start": 780, "heat": 71, "cool": 74, "label": "Aft"}], entry_id="g7c")
+    hass.set_source(target_temp_step=0.5); await settle(hass)
+    at(2026, 9, 23, 13, 0, 1); c._on_timer(None); await settle(hass)
+    at(2026, 9, 23, 13, 0, 9); hass.set_source(temperature=70.5); await settle(hass)
+    check("heat pump storing 71 as 21.5 °C (shows 70.5) isn't a hold", c.hold is None, c.hold)
+    at(2026, 9, 23, 13, 0, 30); hass.set_source(temperature=72); await settle(hass)
+    check("a change at the wall right after it still is", c.hold is not None and c.hold.heat == 72, c.hold)
+
     # A vacation that ends with the schedule paused puts the thermostat back where it was.
     at(2026, 9, 23, 12)
     hass, c, _ = await feature_make(entry_id="g8")
