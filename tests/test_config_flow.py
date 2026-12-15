@@ -38,6 +38,24 @@ async def test_user_flow_creates_entry(hass: HomeAssistant, thermostat: str) -> 
     assert result["options"] == {"cooling_enabled": True, "deadband": 3.0}
 
 
+async def test_user_flow_seeds_cool_from_a_thermostat_in_cool(hass: HomeAssistant, thermostat: str) -> None:
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    hass.states.async_set(
+        SOURCE,
+        "cool",
+        {**hass.states.get(SOURCE).attributes, "temperature": 74},
+    )
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"climate_entity": SOURCE, "cooling_enabled": True}
+        )
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"deadband": 3})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    period = result["data"]["initial_schedule"][0][0]
+    assert period["cool"] == 74 and period["heat"] <= 71
+
+
 async def test_user_flow_creates_heat_only_entry(hass: HomeAssistant, thermostat: str) -> None:
     state = hass.states.get(SOURCE)
     hass.states.async_set(SOURCE, state.state, {**state.attributes, "hvac_modes": ["heat"]})
@@ -332,3 +350,102 @@ async def test_followers_cannot_be_comfort_thermostats(hass: HomeAssistant, ther
         await hass.config_entries.options.async_configure(
             result["flow_id"], _sections(thermostats={"follower_entities": [comfort.entity_id]})
         )
+
+
+async def test_options_error_redraw_keeps_hidden_cooling_values(hass: HomeAssistant, thermostat: str) -> None:
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE},
+        options={"cooling_enabled": False, "deadband": 2, "cool_minutes": 90, "changeover_margin": 2.5},
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    # Cooling is switched on in the same submit that fails (presence without any away set point).
+    form = _sections(presence={"presence_entities": ["person.sam"]})
+    for key in ("deadband", "heat_cool"):
+        form.pop(key)
+    form["health"].pop("cool_minutes")
+    result = await hass.config_entries.options.async_configure(result["flow_id"], form)
+    assert result["errors"] == {"base": "away_setpoints"}
+    # The redrawn form offers the saved values, not the defaults.
+    fields = {str(k): k for k in result["data_schema"].schema}
+    assert fields["deadband"].default() == 2
+    sec = {str(k): v for k, v in result["data_schema"].schema.items()}["heat_cool"]
+    margin = {str(k): k for k in sec.schema.schema}["changeover_margin"]
+    assert margin.default() == 2.5
+    form = _sections(presence={"presence_entities": ["person.sam"], "away_heat": 62, "away_cool": 80})
+    form["deadband"] = 2
+    form["heat_cool"] = {**form["heat_cool"], "changeover_margin": 2.5}
+    form["health"]["cool_minutes"] = 90
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.options.async_configure(result["flow_id"], form)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options["deadband"] == 2 and entry.options["cool_minutes"] == 90
+    assert entry.options["changeover_margin"] == 2.5
+
+
+async def test_options_added_follower_keeps_hidden_fallback(hass: HomeAssistant, thermostat: str) -> None:
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    hass.states.async_set("climate.upstairs", "heat", {"hvac_modes": ["heat"]})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE},
+        options={"deadband": 3, "off_fallback_temperature": 50},
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    fields = {str(k) for k in result["data_schema"].schema}
+    assert "off_fallback_temperature" not in fields
+    # A follower with no Off is added, windows are set, and the form fails on something else.
+    form = _sections(
+        thermostats={"follower_entities": ["climate.upstairs"]},
+        windows={"window_entities": ["binary_sensor.kitchen_window"]},
+        presence={"presence_entities": ["person.sam"]},
+    )
+    result = await hass.config_entries.options.async_configure(result["flow_id"], form)
+    # The saved fallback counts: no window_off_required, and the redrawn form is prefilled with it.
+    assert result["errors"] == {"base": "away_setpoints"}
+    fallback = {str(k): k for k in result["data_schema"].schema}["off_fallback_temperature"]
+    assert fallback.description == {"suggested_value": 50}
+
+
+async def test_reconfigure_points_the_entry_at_another_thermostat(hass: HomeAssistant, thermostat: str) -> None:
+    hass.states.async_set("climate.attic", "heat", {"hvac_modes": ["off", "heat", "cool"], "min_temp": 45, "max_temp": 95})
+    week = [[{"start": 0, "heat": 68, "cool": 74, "label": "Home"}] for _ in range(7)]
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Hallway Comfort",
+        unique_id=SOURCE,
+        data={"climate_entity": SOURCE, "climate_registry_id": "dead-id", "initial_schedule": week},
+        options={"deadband": 3, "follower_entities": ["climate.attic", "climate.den"], "follower_offsets": {"climate.attic": -1, "climate.den": 2}},
+    )
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+    )
+    assert result["type"] is FlowResultType.FORM and result["step_id"] == "reconfigure"
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"climate_entity": "climate.attic"})
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
+    assert entry.unique_id == "climate.attic" and entry.title == "Hallway Comfort"
+    assert entry.data["climate_entity"] == "climate.attic" and entry.data["initial_schedule"] == week
+    assert "climate_registry_id" not in entry.data  # climate.attic is not in the entity registry
+    assert entry.options["deadband"] == 3
+    assert entry.options["follower_entities"] == ["climate.den"] and entry.options["follower_offsets"] == {"climate.den": 2}
+
+
+async def test_reconfigure_aborts_when_another_entry_has_the_thermostat(hass: HomeAssistant, thermostat: str) -> None:
+    hass.states.async_set("climate.attic", "heat", {"hvac_modes": ["off", "heat"]})
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=SOURCE, data={"climate_entity": SOURCE}, options={"deadband": 3})
+    entry.add_to_hass(hass)
+    MockConfigEntry(domain=DOMAIN, unique_id="climate.attic", data={"climate_entity": "climate.attic"}).add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+    )
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"climate_entity": "climate.attic"})
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "already_configured"
+    assert entry.unique_id == SOURCE and entry.data["climate_entity"] == SOURCE

@@ -188,33 +188,57 @@ def period_end(week: Week, day_index: int, index: int) -> int:
 def next_change(week: Week, now: datetime) -> tuple[datetime, Period] | None:
     """The next boundary strictly after `now` where something actually changes.
 
-    A midnight period that just continues the previous day's last one (same set points,
-    label, mode and fan) isn't a change, so it's skipped.
+    Candidates are the block starts and the instants the clocks jump; the answer is the
+    first one where `active_period` differs, so the two always agree across daylight
+    saving changes. A midnight period that just continues the previous day's last one
+    (same set points, label, mode and fan) isn't a change, so it's skipped.
     """
     local = dt_util.as_local(now)
     now_utc = dt_util.as_utc(now)
     current = active_period(week, now)[2]
+    day_starts = [_day_start(local + timedelta(days=offset)) for offset in range(9)]
+    candidates: set[datetime] = set()
     for offset in range(8):
-        day_start = _day_start(local + timedelta(days=offset))
-        day = week[(local.weekday() + offset) % 7]
-        times: dict[datetime, Period] = {}
-        for period in day:
+        day_start = day_starts[offset]
+        for period in week[(local.weekday() + offset) % 7]:
             # Build in wall-clock time (keeps local time across DST), but compare in UTC:
             # same-tzinfo comparisons ignore fold and would misorder the repeated hour.
             wall = day_start + timedelta(minutes=period.start)
-            times[dt_util.as_utc(wall)] = period
-            # The night the clocks go back, a start in the repeated hour comes round twice.
-            # active_period follows the wall clock, so the block takes effect again then.
-            again = dt_util.as_utc(wall.replace(fold=1))
-            if again not in times and _same_wall(dt_util.as_local(again), wall):
-                times[again] = period
-        for when, period in sorted(times.items(), key=lambda item: item[0]):
-            if when <= now_utc:
-                continue
-            if not current.same_settings(period):
-                return when, period
-            current = period
+            # The night the clocks go back, a start in the repeated hour comes round twice;
+            # one in the skipped hour of spring never happens, the clock change covers it.
+            for fold in (0, 1):
+                when = dt_util.as_utc(wall.replace(fold=fold))
+                if _same_wall(dt_util.as_local(when), wall):
+                    candidates.add(when)
+        jump = _clock_change(dt_util.as_utc(day_start), dt_util.as_utc(day_starts[offset + 1]))
+        if jump:
+            candidates.add(jump)
+    for when in sorted(candidates):
+        if when <= now_utc:
+            continue
+        period = active_period(week, when)[2]
+        if not current.same_settings(period):
+            return when, period
+        current = period
     return None
+
+
+def _clock_change(start: datetime, end: datetime) -> datetime | None:
+    """The UTC minute at which the local clock jumps between `start` and `end`, if it does."""
+    def offset(moment: datetime) -> timedelta | None:
+        return dt_util.as_local(moment).utcoffset()
+
+    before = offset(start)
+    if before == offset(end):
+        return None
+    low, high = 0, int((end - start).total_seconds() // 60)
+    while high - low > 1:
+        middle = (low + high) // 2
+        if offset(start + timedelta(minutes=middle)) == before:
+            low = middle
+        else:
+            high = middle
+    return start + timedelta(minutes=high)
 
 
 def _same_wall(a: datetime, b: datetime) -> bool:
