@@ -37,6 +37,9 @@ from . import ComfortConfigEntry
 from .entity import ComfortEntity
 
 SUPPORTED_MODES = (HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL, HVACMode.HEAT_COOL)
+# Home Assistant 2026.11 renamed the temperature members (native_temperature_unit and so on); the
+# old names stop working in 2027.11. Older releases, which hacs.json still allows, only read the old names.
+NATIVE_TEMPERATURES = hasattr(ClimateEntity, "native_temperature_unit")
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -89,7 +92,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         return state is not None and state.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         return self.hass.config.units.temperature_unit
 
     @property
@@ -142,7 +145,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
             return None
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         return self._attrs.get(ATTR_CURRENT_TEMPERATURE)
 
     @property
@@ -173,7 +176,7 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
     # ------------------------------------------------------------ what we want it set to
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         heat, cool = self.controller.setpoints()
         if self.hvac_mode == HVACMode.HEAT:
             return heat
@@ -182,12 +185,19 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         return None
 
     @property
-    def target_temperature_low(self) -> float | None:
+    def native_target_temperature_low(self) -> float | None:
         return self.controller.setpoints()[0] if self.hvac_mode == HVACMode.HEAT_COOL else None
 
     @property
-    def target_temperature_high(self) -> float | None:
+    def native_target_temperature_high(self) -> float | None:
         return self.controller.setpoints()[1] if self.hvac_mode == HVACMode.HEAT_COOL else None
+
+    if not NATIVE_TEMPERATURES:
+        temperature_unit = native_temperature_unit
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
+        target_temperature_low = native_target_temperature_low
+        target_temperature_high = native_target_temperature_high
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

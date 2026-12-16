@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import importlib
+import logging
 
 import pytest
 
@@ -12,6 +14,7 @@ from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
+from custom_components.comfort_schedule import climate
 from custom_components.comfort_schedule.const import DOMAIN
 from custom_components.comfort_schedule.diagnostics import async_get_config_entry_diagnostics
 from custom_components.comfort_schedule.schedule import Period, next_change
@@ -59,6 +62,18 @@ async def test_setup_creates_entities(hass: HomeAssistant, entry: MockConfigEntr
     assert "heat_cool" in climate.attributes["hvac_modes"]  # switched by us: the thermostat has Heat and Cool only
     for service in ("set_vacation", "cancel_vacation", "filter_changed", "apply_suggestion", "dismiss_suggestion", "resume_window_pause"):
         assert hass.services.has_service(DOMAIN, service), service
+
+
+async def test_climate_temperatures_use_the_current_api(
+    hass: HomeAssistant, entry: MockConfigEntry, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Home Assistant 2026.11 warns, when the class is defined, about the old temperature members."""
+    with caplog.at_level(logging.WARNING):
+        importlib.reload(climate)
+    assert "provides the deprecated" not in caplog.text
+    state = hass.states.get(_entity(hass, entry, "climate"))
+    assert state.attributes["current_temperature"] == 69
+    assert state.attributes["temperature"] == 68  # the Home block's heat set point, in Heat
 
 
 async def test_multiple_thermostats_keep_schedule_and_health_data_isolated(
