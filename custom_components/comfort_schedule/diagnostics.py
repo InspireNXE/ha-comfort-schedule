@@ -8,21 +8,24 @@ from homeassistant.components.diagnostics import REDACTED, async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import ComfortConfigEntry
-from .const import CONF_NOTIFY, CONF_PRESENCE, CONF_WINDOWS
+from .const import CONF_AWAY_COOL, CONF_AWAY_HEAT, CONF_NOTIFY, CONF_PRESENCE, CONF_WINDOWS
 from .schedule import week_to_json
 
-TO_REDACT = {CONF_PRESENCE, CONF_NOTIFY, CONF_WINDOWS}
+TO_REDACT = {CONF_PRESENCE, CONF_NOTIFY, CONF_WINDOWS, CONF_AWAY_HEAT, CONF_AWAY_COOL}
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ComfortConfigEntry) -> dict[str, Any]:
     c = entry.runtime_data
     state = c.source_state()
     window = c.window_info()
-    # Whether the house is empty is who is home, too.
-    status = REDACTED if c.status() == "away" else c.status()
+    # Whether the house is empty is who is home, too. With presence set up, showing the
+    # marker only during Away would give it away, so hide these whenever it is set up.
+    status = c.status()
     desired = c.desired()
-    if desired is not None and desired[2] == "away":
-        desired = REDACTED
+    if entry.options.get(CONF_PRESENCE):
+        status = REDACTED
+        if desired is not None:
+            desired = REDACTED
     return {
         "options": async_redact_data(dict(entry.options), TO_REDACT),
         "source": {

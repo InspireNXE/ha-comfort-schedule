@@ -33,14 +33,27 @@ class Learning:
 
     def __init__(self, unit: str = "°F", near: float | None = None) -> None:
         self.samples: list[dict[str, Any]] = []
+        # The unit the rates and outdoor temperatures are in; saved with them so a change converts.
+        self.unit = unit
         self.near = near if near else NEAR_OUTDOOR * 5 / 9 if unit == "°C" else NEAR_OUTDOOR
 
-    def load(self, data: Any) -> None:
+    def load(self, data: Any, saved_unit: str | None = None) -> None:
         samples = data if isinstance(data, list) else []
         self.samples = [
             s for s in samples
             if isinstance(s, dict) and s.get("kind") in ("heat", "cool") and isinstance(s.get("rate"), (int, float))
         ][-MAX_SAMPLES:]
+        # No saved unit means the current one.
+        if saved_unit in ("°C", "°F") and saved_unit != self.unit:
+            to_c = saved_unit == "°F"
+            converted = []
+            for s in self.samples:
+                out = s.get("out")
+                s = {**s, "rate": round(s["rate"] * (5 / 9 if to_c else 9 / 5), 3)}
+                if isinstance(out, (int, float)):
+                    s["out"] = round((out - 32) * 5 / 9 if to_c else out * 9 / 5 + 32, 1)
+                converted.append(s)
+            self.samples = converted
 
     def dump(self) -> list[dict[str, Any]]:
         return self.samples

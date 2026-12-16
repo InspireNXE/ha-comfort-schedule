@@ -19,8 +19,8 @@ from homeassistant.util import dt as dt_util
 
 REFRESH = timedelta(minutes=30)
 LOOKAHEAD = timedelta(hours=24)
-# Forecast points older than this are stale (the weather entity stopped updating).
-STALE = timedelta(hours=3)
+# A forecast fetched longer ago than this is stale (the weather entity stopped answering).
+STALE = timedelta(hours=6)
 
 
 def _convert(value: float, unit: str | None, want: str) -> float:
@@ -43,17 +43,26 @@ def parse(items: Any, unit: str | None, want: str) -> list[tuple[datetime, float
     return sorted(out)
 
 
-def mean_between(points: list[tuple[datetime, float]], start: datetime, end: datetime) -> float | None:
+def stale(fetched: datetime | None, now: datetime) -> bool:
+    """The forecast was last fetched (successfully) too long ago to trust. Unknown counts as fresh."""
+    return fetched is not None and now - fetched > STALE
+
+
+def mean_between(
+    points: list[tuple[datetime, float]], start: datetime, end: datetime, fetched: datetime | None = None
+) -> float | None:
     """The mean forecast temperature from start to end (the hour containing start counts)."""
-    if not points or points[-1][0] < start - STALE:
+    if not points or stale(fetched, start):
         return None
     vals = [t for when, t in points if start - timedelta(hours=1) < when <= end]
     return round(sum(vals) / len(vals), 1) if vals else None
 
 
-def low_within(points: list[tuple[datetime, float]], now: datetime, span: timedelta = LOOKAHEAD) -> tuple[float, datetime] | None:
+def low_within(
+    points: list[tuple[datetime, float]], now: datetime, span: timedelta = LOOKAHEAD, fetched: datetime | None = None
+) -> tuple[float, datetime] | None:
     """The lowest forecast temperature from now to now + span, and when."""
-    if not points or points[-1][0] < now - STALE:
+    if not points or stale(fetched, now):
         return None
     window = [(t, when) for when, t in points if now - timedelta(hours=1) < when <= now + span]
     if not window:

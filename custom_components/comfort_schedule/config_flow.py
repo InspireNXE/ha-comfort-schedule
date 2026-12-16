@@ -53,6 +53,7 @@ from .const import (
     CONF_CHANGEOVER_MARGIN,
     CONF_CHANGEOVER_MINUTES,
     CONF_CLIMATE,
+    CONF_CLIMATE_REGISTRY_ID,
     CONF_COOL_COST,
     CONF_COOL_MINUTES,
     CONF_COOLING_ENABLED,
@@ -76,6 +77,7 @@ from .const import (
     CONF_OFF_FALLBACK,
     CONF_OUTDOOR,
     CONF_PRESENCE,
+    CONF_SOURCE_CHANGED,
     CONF_SUGGESTIONS,
     CONF_TREND_DROP,
     CONF_WRONG_WAY,
@@ -220,6 +222,60 @@ class ComfortScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Point this entry (schedule, options, history) at a replacement thermostat."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            source = user_input[CONF_CLIMATE]
+            registry = er.async_get(self.hass)
+            reg_entry = registry.async_get(source)
+            state = self.hass.states.get(source)
+            other = self.hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, source)
+            options = dict(entry.options)
+            if reg_entry is not None and reg_entry.platform == DOMAIN:
+                errors[CONF_CLIMATE] = "own_entity"
+            elif state is None:
+                errors[CONF_CLIMATE] = "not_found"
+            elif other is not None and other.entry_id != entry.entry_id:
+                return self.async_abort(reason="already_configured")
+            elif source == entry.data.get(CONF_CLIMATE):
+                return self.async_abort(reason="reconfigure_successful")
+            elif not _has_native_off(state) and options.get(CONF_WINDOWS) and options.get(CONF_OFF_FALLBACK) is None:
+                errors[CONF_CLIMATE] = "window_off_required"
+            elif not _has_native_off(state) and options.get(CONF_OFF_FALLBACK) is not None and not _valid_number_between(
+                options[CONF_OFF_FALLBACK],
+                _float(state.attributes.get(ATTR_MIN_TEMP), unit_defaults(self.hass.config.units.temperature_unit)[0]),
+                _float(state.attributes.get(ATTR_MAX_TEMP), unit_defaults(self.hass.config.units.temperature_unit)[1]),
+            ):
+                errors[CONF_CLIMATE] = "fallback_out_of_range"
+            else:
+                data = {**entry.data, CONF_CLIMATE: source, CONF_SOURCE_CHANGED: True}
+                if reg_entry is not None:
+                    data[CONF_CLIMATE_REGISTRY_ID] = reg_entry.id
+                else:  # not in the registry: the old id would take the next setup back to the dead thermostat
+                    data.pop(CONF_CLIMATE_REGISTRY_ID, None)
+                # The new source can't also be a follower of this entry.
+                followers = [e for e in options.get(CONF_FOLLOWERS) or [] if e != source]
+                offsets = {e: v for e, v in (options.get(CONF_FOLLOWER_OFFSETS) or {}).items() if e in followers}
+                options.pop(CONF_FOLLOWERS, None)
+                options.pop(CONF_FOLLOWER_OFFSETS, None)
+                if followers:
+                    options[CONF_FOLLOWERS] = followers
+                if offsets:
+                    options[CONF_FOLLOWER_OFFSETS] = offsets
+                # A loaded entry has an update listener that reloads it; reloading here too would reload twice.
+                finish = self.async_update_and_abort if entry.update_listeners else self.async_update_reload_and_abort
+                return finish(entry, unique_id=source, data=data, options=options)
+        schema = vol.Schema({vol.Required(CONF_CLIMATE): EntitySelector(EntitySelectorConfig(domain="climate"))})
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                schema, user_input or {CONF_CLIMATE: entry.data.get(CONF_CLIMATE)}
+            ),
+            errors=errors,
+        )
+
     async def async_step_cooling(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Collect the setting that only applies to systems with cooling."""
         unit = self.hass.config.units.temperature_unit
@@ -270,10 +326,13 @@ class ComfortScheduleConfigFlow(ConfigFlow, domain=DOMAIN):
         attrs = state.attributes if state else {}
         _, _, default_heat, default_cool, _ = unit_defaults(self.hass.config.units.temperature_unit)
         current_target = attrs.get(ATTR_TEMPERATURE)
+        low, high = attrs.get(ATTR_TARGET_TEMP_LOW), attrs.get(ATTR_TARGET_TEMP_HIGH)
+        # A thermostat in Cool with one target: that target is the cool set point, not heat.
+        in_cool = cooling and state is not None and state.state == "cool" and low is None and high is None
         heat, cool = guard(
-            _float(attrs.get(ATTR_TARGET_TEMP_LOW), _float(current_target, default_heat)),
-            _float(attrs.get(ATTR_TARGET_TEMP_HIGH), default_cool),
-            None,
+            default_heat if in_cool else _float(low, _float(current_target, default_heat)),
+            _float(current_target, default_cool) if in_cool else _float(high, default_cool),
+            "cool" if in_cool else None,
             deadband if cooling else 0,
             *self._limits,
         )
@@ -326,6 +385,10 @@ def flatten(user_input: dict[str, Any]) -> dict[str, Any]:
 class ComfortScheduleOptionsFlow(OptionsFlow):
     """Deadband, notifications, holds, health, Heat/Cool, presence, energy, learning, more thermostats."""
 
+    # What the form last shown (None before the first draw): saved values of fields it left out are kept.
+    _shown_cooling: bool | None = None
+    _shown_fallback: bool | None = None
+
     def _fallback_shown(self, followers: list[str] | None = None) -> bool:
         """The Off fallback field is offered when the main thermostat or a follower has no native Off."""
         if not _has_native_off(self.hass.states.get(self.config_entry.data.get(CONF_CLIMATE))):
@@ -338,22 +401,27 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
+        kept: dict[str, Any] = {}
         if user_input is not None:
             data = flatten(user_input)
             cooling = bool(data.get(CONF_COOLING_ENABLED, True))
-            was_cooling = bool(self.config_entry.options.get(CONF_COOLING_ENABLED, True))
-            if not cooling or not was_cooling:
+            saved = self.config_entry.options
+            shown_cooling = (
+                self._shown_cooling if self._shown_cooling is not None else bool(saved.get(CONF_COOLING_ENABLED, True))
+            )
+            shown_fallback = self._shown_fallback if self._shown_fallback is not None else self._fallback_shown()
+            # Fields the form on screen left out keep their saved value, and fill the form again after an error.
+            if not shown_cooling:
+                kept.update({key: saved[key] for key in COOLING_OPTIONS if key not in data and key in saved})
+            if not shown_fallback and CONF_OFF_FALLBACK not in data and CONF_OFF_FALLBACK in saved:
+                kept[CONF_OFF_FALLBACK] = saved[CONF_OFF_FALLBACK]
+            data.update(kept)
+            if not cooling:
                 for key in COOLING_OPTIONS:
-                    if key not in data and key in self.config_entry.options:
-                        data[key] = self.config_entry.options[key]
+                    if key not in data and key in saved:
+                        data[key] = saved[key]
             source_state = self.hass.states.get(self.config_entry.data.get(CONF_CLIMATE))
             fallback_shown = self._fallback_shown(list(data.get(CONF_FOLLOWERS) or []))
-            if (
-                not fallback_shown
-                and CONF_OFF_FALLBACK not in data
-                and CONF_OFF_FALLBACK in self.config_entry.options
-            ):
-                data[CONF_OFF_FALLBACK] = self.config_entry.options[CONF_OFF_FALLBACK]
             fallback = data.get(CONF_OFF_FALLBACK)
             low, high, *_ = unit_defaults(self.hass.config.units.temperature_unit)
             if source_state is not None:
@@ -373,7 +441,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
             else:
                 data.pop(CONF_FOLLOWER_OFFSETS, None)
                 return self.async_create_entry(data=data)
-        opts = flatten(user_input) if user_input is not None else dict(self.config_entry.options)
+        opts = {**flatten(user_input), **kept} if user_input is not None else dict(self.config_entry.options)
         unit = self.hass.config.units.temperature_unit
         low, high, *_ = unit_defaults(unit)
         celsius = unit == UnitOfTemperature.CELSIUS
@@ -382,6 +450,9 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
         source_state = self.hass.states.get(source) if source else None
         source_low = _float(source_state.attributes.get(ATTR_MIN_TEMP), low) if source_state else low
         source_high = _float(source_state.attributes.get(ATTR_MAX_TEMP), high) if source_state else high
+
+        self._shown_cooling = cooling
+        self._shown_fallback = self._fallback_shown(list(opts.get(CONF_FOLLOWERS) or []))
 
         def req(key: str, default: Any) -> vol.Required:
             return vol.Required(key, default=opts.get(key, default))
@@ -398,7 +469,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                 req(CONF_COOLING_ENABLED, True): BooleanSelector(),
                 **(
                     {opt(CONF_OFF_FALLBACK): _degrees(unit, source_low, source_high, 0.5)}
-                    if self._fallback_shown(list(opts.get(CONF_FOLLOWERS) or [])) else {}
+                    if self._shown_fallback else {}
                 ),
                 **({
                     req(CONF_DEADBAND, unit_defaults(unit)[4]): _degrees(unit, 0.5, 10, 0.5)

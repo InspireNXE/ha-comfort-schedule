@@ -43,6 +43,10 @@ def test_mean_and_low() -> None:
     # A forecast that stopped updating hours ago isn't used.
     assert fc.low_within(pts, T0 + timedelta(hours=10)) is None
     assert fc.mean_between([], T0, T0) is None
+    # One fetched more than 6 hours ago isn't used either, even with points still ahead.
+    assert fc.low_within(pts, T0, fetched=T0 - timedelta(hours=7)) is None
+    assert fc.mean_between(pts, T0, T0 + timedelta(hours=2), T0 - timedelta(hours=7)) is None
+    assert fc.low_within(pts, T0, fetched=T0 - timedelta(hours=5)) == (10, T0 + timedelta(hours=3))
 
 
 def test_shallow_heat() -> None:

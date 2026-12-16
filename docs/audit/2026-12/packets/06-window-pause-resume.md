@@ -1,0 +1,17 @@
+# Packet 06: Window pause resumes to the right state, even across unavailability, reopen races and block changes
+
+Rating: Guided (write a short plan first in your report, then implement). Findings: P1A-2, P1A-3, P1A-4 (Medium), P1A-5, P1A-9 (Low). Depends on 05. Runner: Sonnet, high.
+Files: controller.py (`_window_snapshot`, `_update_windows`, `_async_resume_window`, `_enter_period`, `_source_changed`, `_data_to_save`/`async_load` window fields), tests/test_init.py (window tests live at ~126-430; CI only), tools/emu_test.py if you can drive windows there (check whether feature_make supports window options). Line numbers are from commit 6eed68f plus earlier packets (re-find by function name). Verifier repro harness for many controller findings: C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\v1a\repro.py (run `python repro.py W:/ha-comfort-schedule`); read it for ready-made scenarios, but put regression checks in tools/emu_test.py.
+
+## Why
+1. P1A-2: `_async_resume_window` clears `_window_phase`/`_window_restore` and saves (~1509-1515) BEFORE restoring. If the thermostat is unavailable (restart after resume_at passed; radio dropout), HA skips the set_hvac_mode silently and nothing retries; on return the thermostat reports Off (the pause put it there) and `_async_write` returns early for Off. Heating stays Off.
+2. P1A-3 + P1A-9 (one root cause): resume can't tell whether a block started during the pause. `_enter_period` returns early while suppressed (~2156-2157) but `_on_timer` already advanced `_period_key`. Resume consults the block's mode/fan only if the snapshot mode isn't Off (~1520-1529): Night Off -> Wake Heat during the pause stays Off (P1A-3). Conversely, when no block started, resume overrides a user-chosen mode/fan with the block's (P1A-9).
+3. P1A-4: `_window_snapshot` (~1358) stores `proxy_mode()` which can be "unavailable"/"unknown" (truthy, so the `or self.last_active_mode` fallback never applies); resume sends hvac_mode "unavailable", sets `emulating=False`, and vol.Invalid escapes `except HomeAssistantError`.
+4. P1A-5: a contact reopening while resume is awaiting service calls re-snapshots live Off state (thermostat and followers) as the state to return to.
+
+## Changes
+1. Record in the window state (persisted with phase/restore) that a block started during the pause (set in `_enter_period` when suppressed). At resume: if set, apply that block's mode/fan regardless of the snapshot mode; if not, restore the snapshot's mode/fan (don't override with the block's).
+2. Snapshot: treat unavailable/unknown source states as no mode (fall back to `last_active_mode`, or heat_cool when emulating). At restore, validate the mode (a real HVACMode the device or emulation supports) so an already-persisted bad snapshot is handled.
+3. Don't clear phase/restore until the restore has been issued to an available thermostat. If unavailable, keep them and resume from the unavailable->available branch of `_source_changed`.
+4. Mark "resuming" while the restore is in flight; a reopen during it reuses the pending snapshot instead of taking a new one.
+5. Tests: add tests in tests/test_init.py next to the existing window tests for: block with mode starting during a pause whose snapshot is Off; user mode kept when no block started; snapshot taken while unavailable; resume while thermostat unavailable then available. If emu_test.py can drive windows, add equivalent emu checks and show FAIL before the fix.

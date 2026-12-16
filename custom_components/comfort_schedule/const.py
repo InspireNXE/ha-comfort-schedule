@@ -20,7 +20,11 @@ STORAGE_VERSION = 1
 
 # Config entry data
 CONF_CLIMATE = "climate_entity"
+# The thermostat's entity registry id (survives a rename of its entity id); added to older entries at setup.
+CONF_CLIMATE_REGISTRY_ID = "climate_registry_id"
 CONF_INITIAL_SCHEDULE = "initial_schedule"
+# Set when the entry was pointed at another thermostat: the next load forgets the old one's stored state.
+CONF_SOURCE_CHANGED = "source_changed"
 
 # Options
 CONF_DEADBAND = "deadband"
