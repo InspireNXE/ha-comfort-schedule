@@ -2355,7 +2355,7 @@ class ComfortController:
                         {ATTR_ENTITY_ID: entity_id, ATTR_HVAC_MODE: HVACMode.HEAT}, blocking=True,
                     )
                 reported = state.attributes.get(ATTR_TEMPERATURE)
-                if _same(reported, target) or _rounded(reported, target, state):
+                if _same(reported, target) or _rounded(reported, target, state, self._unit()):
                     self._follower_off_sent.pop(entity_id, None)  # it took it: a change by hand after this is put back
                 else:
                     data = {ATTR_TEMPERATURE: round(target, 1)}
@@ -2782,7 +2782,7 @@ class ComfortController:
             if (
                 data
                 and self._follower_sent.get(entity_id, ({},))[0] == data
-                and all(_rounded(state.attributes.get(key), want, state) for key, want in data.items())
+                and all(_rounded(state.attributes.get(key), want, state, self._unit()) for key, want in data.items())
             ):
                 continue  # this went out already and it's within a step of it: the follower rounds, it's in place
             if not data:
@@ -3032,7 +3032,7 @@ class ComfortController:
             return False
         return all(
             (value := new.attributes.get(key)) is not None
-            and (_same(value, want) or _rounded(value, want, new))
+            and (_same(value, want) or _rounded(value, want, new, self._unit()))
             for key, want in self._expected.items()
         )
 
@@ -3082,7 +3082,7 @@ class ComfortController:
                 continue
             if any(
                 dt_util.utcnow() - when < WRITE_GRACE
-                and ((key in sent and (_same(after, sent[key]) or _rounded(after, sent[key], new)))
+                and ((key in sent and (_same(after, sent[key]) or _rounded(after, sent[key], new, self._unit())))
                      or (key in before and _same(after, before[key])))
                 for when, sent, before in self._recent_writes
             ):
