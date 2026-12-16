@@ -52,7 +52,20 @@ class HealthMonitor:
         self.action: str | None = None
         self.run_start: datetime | None = None
         self.start_temp: float | None = None
+        # What the warnings measure from: the run start, moved forward when the set point moves
+        # away from the room (run_start/start_temp stay the run's, for runtime and learning).
+        self.warn_start: datetime | None = None
+        self.warn_temp: float | None = None
         self.last_temp: float | None = None
+        # What learning measures from: the run start, moved forward when the set point moves away
+        # from a room that was holding it (the hold before isn't part of the recovery).
+        self.learn_start: datetime | None = None
+        self.learn_temp: float | None = None
+        # When (and at what temperature) the room first got to the set point band in this run, so
+        # learning measures the recovery and not the hours spent holding the set point afterwards.
+        self.reach_at: datetime | None = None
+        self.reach_temp: float | None = None
+        self.started_at_target = False
         self.heat_target: float | None = None
         self.cool_target: float | None = None
         # When the thermostat last stopped reporting the run (it ends after RUN_GAP).
@@ -63,6 +76,9 @@ class HealthMonitor:
         self.problem_since: datetime | None = None
         self.problem_action: str | None = None
         self.problem_detail: dict[str, Any] = {}
+        # The numbers in the open problem's message, kept for once the run (and its warning clock) has ended.
+        self.problem_minutes: int | None = None
+        self.problem_change: float | None = None
         self._unsub_tick: CALLBACK_TYPE | None = None
 
     @property
@@ -88,6 +104,18 @@ class HealthMonitor:
             return 0
         return int((dt_util.utcnow() - self.run_start).total_seconds() // 60)
 
+    def _warn_minutes(self) -> int:
+        if self.warn_start is None:
+            return 0
+        return int((dt_util.utcnow() - self.warn_start).total_seconds() // 60)
+
+    def _warn_progress(self) -> float | None:
+        """Like progress(), but since the warning clock started (the last set point move away from the room)."""
+        if self.warn_temp is None or self.last_temp is None or self.action is None:
+            return None
+        delta = self.last_temp - self.warn_temp
+        return delta if self.action == HVACAction.HEATING else -delta
+
     def progress(self) -> float | None:
         """Temperature movement toward the set point since the run started (negative = wrong way)."""
         if self.start_temp is None or self.last_temp is None or self.action is None:
@@ -103,6 +131,16 @@ class HealthMonitor:
             "action": self.action,
             "run_minutes": self.run_minutes(),
             "progress": round(progress, 1) if progress is not None else None,
+            # What the problem message measures (since the warning clock started); only while one is open.
+            # Once the run has ended (warning still open) the numbers the message gave.
+            "warn_minutes": (
+                (self._warn_minutes() if self.warn_start is not None else self.problem_minutes) if self.problem else None
+            ),
+            "warn_change": (
+                (round(warn, 1) if (warn := self._warn_progress()) is not None else self.problem_change)
+                if self.problem
+                else None
+            ),
         }
 
     @callback
@@ -118,8 +156,29 @@ class HealthMonitor:
         # Range-capable thermostats report low/high as None outside heat_cool.
         low, high = _as_float(attrs.get(ATTR_TARGET_TEMP_LOW)), _as_float(attrs.get(ATTR_TARGET_TEMP_HIGH))
         single = _as_float(attrs.get(ATTR_TEMPERATURE))
+        old_heat, old_cool = self.heat_target, self.cool_target
+        was_holding = self.action is not None and self._at_target()  # against the old target
         self.heat_target = low if low is not None else single
         self.cool_target = high if high is not None else single
+        # A run that was holding the room at its set point starts over, as far as warnings go,
+        # when the target moves away from the room (heat up, cool down): it wasn't failing to
+        # reach a goal that didn't exist yet. A run that never got there keeps its clock, or
+        # nudging the set point up would hide a system that isn't working.
+        receded = was_holding and (
+            (
+                self.action == HVACAction.HEATING
+                and old_heat is not None
+                and self.heat_target is not None
+                and self.heat_target > old_heat
+            )
+            or (
+                self.action == HVACAction.COOLING
+                and old_cool is not None
+                and self.cool_target is not None
+                and self.cool_target < old_cool
+            )
+        )
+        moved = receded and self.problem is None
 
         if state.state == HVACMode.OFF:
             if self.action is not None:
@@ -134,13 +193,60 @@ class HealthMonitor:
                 self.action = action
                 self.run_start = dt_util.utcnow()
                 self.start_temp = temp
+                self.warn_start = self.run_start
+                self.warn_temp = temp
+                self.learn_start = self.run_start
+                self.learn_temp = temp
                 self.wrong_since = None
+                self.reach_at = self.reach_temp = None
+                self.started_at_target = self._at_target()
             elif self.start_temp is None:
                 self.start_temp = temp
+                self.warn_temp = temp
+                self.learn_start = self.learn_start or dt_util.utcnow()
+                self.learn_temp = temp
+                self.started_at_target = self._at_target()
             self.paused_at = None
         elif self.action is not None and self.paused_at is None:
             # A short idle blip between updates keeps the run going.
             self.paused_at = dt_util.utcnow()
+
+        if moved and self.action is not None:
+            self.warn_start = dt_util.utcnow()
+            self.warn_temp = self.last_temp
+            self.wrong_since = None
+
+        if receded and self.action is not None and self.last_temp is not None and not self._at_target():
+            # Learning starts over from here, whether or not a warning is open: the recovery to
+            # the new set point is what it measures, not the hold before it.
+            origin = self.learn_start or self.run_start
+            if (
+                self.reach_at is not None
+                and self.reach_temp is not None
+                and not self.started_at_target
+                and origin is not None
+                and self.learn_temp is not None
+            ):
+                # The leg that reached the old set point is a recovery too: report it before starting over.
+                delta = self.reach_temp - self.learn_temp
+                gained = delta if self.action == HVACAction.HEATING else -delta
+                if round(gained, 2) < self._c.min_progress:
+                    gained = None  # (the floor of _run_ended)
+                self._c.run_finished(self.action, (self.reach_at - origin).total_seconds() / 60, gained)
+            self.learn_start = dt_util.utcnow()
+            self.learn_temp = self.last_temp
+            self.reach_at = self.reach_temp = None
+            self.started_at_target = False
+
+        if (
+            self.action is not None
+            and self.paused_at is None
+            and self.reach_at is None
+            and not self.started_at_target
+            and self.start_temp is not None
+            and self._at_target()
+        ):
+            self.reach_at, self.reach_temp = dt_util.utcnow(), self.last_temp
 
         self._evaluate()
         if self.action is None and self.problem and self._at_target(
@@ -177,7 +283,7 @@ class HealthMonitor:
         return False
 
     def _worked(self) -> bool:
-        progress = self.progress()
+        progress = self._warn_progress()
         return self._at_target(near=self._c.min_progress / 2) or (
             progress is not None and progress >= self._c.min_progress
         )
@@ -189,12 +295,41 @@ class HealthMonitor:
         if self.action is not None and self.run_start is not None:
             # Up to when it stopped, not the end of the idle gap that confirmed it.
             end = self.paused_at or dt_util.utcnow()
-            self._c.run_finished(self.action, (end - self.run_start).total_seconds() / 60, self.progress())
+            origin, origin_temp = self.learn_start or self.run_start, self.learn_temp
+            minutes = (end - origin).total_seconds() / 60
+            gained = None
+            if origin_temp is not None and self.last_temp is not None:
+                delta = self.last_temp - origin_temp
+                gained = delta if self.action == HVACAction.HEATING else -delta
+            if self.reach_at is not None and self.reach_temp is not None and origin_temp is not None:
+                # Learn from the recovery: up to when the room got to the set point, not the hold after.
+                minutes = (min(self.reach_at, end) - origin).total_seconds() / 60
+                delta = self.reach_temp - origin_temp
+                gained = delta if self.action == HVACAction.HEATING else -delta
+                if round(gained, 2) < self._c.min_progress:
+                    gained = None  # a degree or less to the edge of the band is sensor noise, not a rate
+            elif self.started_at_target:
+                gained = None  # it was already there: nothing to learn about how fast it gets there
+            self._c.run_finished(self.action, minutes, gained)
         self.action = None
         self.run_start = None
         self.start_temp = None
+        self.warn_start = None
+        self.warn_temp = None
+        self.learn_start = None
+        self.learn_temp = None
         self.paused_at = None
         self.wrong_since = None
+        self.reach_at = None
+        self.reach_temp = None
+        self.started_at_target = False
+
+    @callback
+    def source_removed(self) -> None:
+        """The thermostat entity is gone: end the run and drop its warning."""
+        if self.action is not None:
+            self._run_ended()
+        self._clear("The thermostat is no longer available, so the warning was cleared.")
 
     @callback
     def _evaluate(self) -> None:
@@ -204,10 +339,10 @@ class HealthMonitor:
             if dt_util.utcnow() - self.paused_at > RUN_GAP:
                 self._run_ended()
             return
-        progress = self.progress()
+        progress = self._warn_progress()
         if progress is None:
             return
-        minutes = self.run_minutes()
+        minutes = self._warn_minutes()
 
         if self.problem:
             if self._worked():
@@ -271,6 +406,7 @@ class HealthMonitor:
         self.problem_since = dt_util.utcnow()
         title, message, advice = self._describe(reason, minutes, progress)
         self.problem_detail = {"title": title, "message": message, "advice": advice}
+        self.problem_minutes, self.problem_change = minutes, round(progress, 1)
         _LOGGER.warning("%s: %s", title, message)
 
         hass = self._c.hass
@@ -304,6 +440,7 @@ class HealthMonitor:
         self.problem = None
         self.problem_since = None
         self.problem_detail = {}
+        self.problem_minutes = self.problem_change = None
         ir.async_delete_issue(self._c.hass, DOMAIN, self.issue_id)
         self._c.async_send_notification(title, message)
         self._c.async_notify_listeners()

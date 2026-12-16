@@ -8,8 +8,8 @@ import logging
 
 import pytest
 
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import ServiceValidationError, Unauthorized, UnknownUser
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed, async_mock_service
@@ -452,6 +452,112 @@ async def test_window_resume_applies_new_off_block_with_virtual_off(
     assert window_entry.runtime_data.virtual_off
 
 
+async def _window_options(hass: HomeAssistant, entry: MockConfigEntry, contact: str) -> dict:
+    """Give the entry a window contact (no resume delay); returns the thermostat's attributes."""
+    hass.states.async_set(contact, "off")
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            "window_entities": [contact],
+            "window_delay": 0,
+            "window_unavailable_behavior": "last_known",
+        },
+    )
+    await hass.async_block_till_done()
+    return dict(hass.states.get(SOURCE).attributes)
+
+
+async def test_window_resume_applies_a_block_that_began_during_the_pause_from_off(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    contact = "binary_sensor.den_window"
+    attrs = await _window_options(hass, entry, contact)
+    climate = _entity(hass, entry, "climate")
+    hass.states.async_set(SOURCE, "off", attrs)  # it was off when the window opened
+    hass.states.async_set(contact, "on")
+    await hass.async_block_till_done()
+    heat_week = [
+        [{"start": 0, "heat": 68, "cool": 74, "label": "Day", "mode": "heat"}] for _ in range(7)
+    ]
+    await hass.services.async_call(
+        DOMAIN, "set_schedule", {"entity_id": climate, "schedule": heat_week}, blocking=True
+    )
+    mode_calls = async_mock_service(hass, "climate", "set_hvac_mode")
+
+    hass.states.async_set(contact, "off")
+    await hass.async_block_till_done()
+    assert [call.data["hvac_mode"] for call in mode_calls] == ["heat"]
+
+
+async def test_window_resume_keeps_the_mode_chosen_before_when_no_block_began(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    contact = "binary_sensor.study_window"
+    attrs = await _window_options(hass, entry, contact)
+    climate = _entity(hass, entry, "climate")
+    heat_week = [
+        [{"start": 0, "heat": 68, "cool": 74, "label": "Day", "mode": "heat"}] for _ in range(7)
+    ]
+    await hass.services.async_call(
+        DOMAIN, "set_schedule", {"entity_id": climate, "schedule": heat_week}, blocking=True
+    )
+    hass.states.async_set(SOURCE, "cool", attrs)  # picked at the wall after the block began
+    await hass.async_block_till_done()
+    hass.states.async_set(contact, "on")
+    await hass.async_block_till_done()
+    hass.states.async_set(SOURCE, "off", attrs)  # held off by the pause
+    mode_calls = async_mock_service(hass, "climate", "set_hvac_mode")
+
+    hass.states.async_set(contact, "off")
+    await hass.async_block_till_done()
+    assert [call.data["hvac_mode"] for call in mode_calls] == ["cool"]
+
+
+async def test_window_snapshot_taken_while_unavailable_returns_to_the_last_active_mode(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    contact = "binary_sensor.attic_window"
+    attrs = await _window_options(hass, entry, contact)
+    hass.states.async_set(SOURCE, "unavailable")
+    await hass.async_block_till_done()
+    hass.states.async_set(contact, "on")
+    await hass.async_block_till_done()
+    assert entry.runtime_data._window_restore["mode"] == "heat"
+    hass.states.async_set(SOURCE, "off", attrs)
+    await hass.async_block_till_done()
+    mode_calls = async_mock_service(hass, "climate", "set_hvac_mode")
+
+    hass.states.async_set(contact, "off")
+    await hass.async_block_till_done()
+    assert [call.data["hvac_mode"] for call in mode_calls] == ["heat"]
+
+
+async def test_window_resume_waits_for_an_unavailable_thermostat(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    contact = "binary_sensor.cellar_window"
+    attrs = await _window_options(hass, entry, contact)
+    hass.states.async_set(contact, "on")
+    await hass.async_block_till_done()
+    hass.states.async_set(SOURCE, "off", attrs)  # held off by the pause
+    await hass.async_block_till_done()
+    hass.states.async_set(SOURCE, "unavailable")
+    await hass.async_block_till_done()
+    mode_calls = async_mock_service(hass, "climate", "set_hvac_mode")
+
+    hass.states.async_set(contact, "off")
+    await hass.async_block_till_done()
+    controller = entry.runtime_data
+    assert controller.window_suppressed and controller._window_restore["mode"] == "heat"
+    assert mode_calls == []
+
+    hass.states.async_set(SOURCE, "off", attrs)
+    await hass.async_block_till_done()
+    assert not controller.window_suppressed
+    assert [call.data["hvac_mode"] for call in mode_calls] == ["heat"]
+
+
 async def test_heat_only_virtual_off(hass: HomeAssistant) -> None:
     hass.states.async_set(
         SOURCE,
@@ -555,6 +661,42 @@ async def test_vacation_service(hass: HomeAssistant, entry: MockConfigEntry) -> 
     assert hass.states.get(climate).attributes["status"] == "schedule"
 
 
+async def test_actions_run_while_the_thermostat_is_unavailable(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    climate = _entity(hass, entry, "climate")
+    hass.states.async_set(SOURCE, "unavailable")
+    await hass.async_block_till_done()
+    assert hass.states.get(climate).state == "unavailable"
+    end = dt_util.now() + timedelta(days=2)
+    await hass.services.async_call(
+        DOMAIN, "set_vacation", {"entity_id": climate, "end": end.isoformat(), "heat": 60, "cool": 82}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.vacation is not None
+    await hass.services.async_call(DOMAIN, "cancel_vacation", {"entity_id": climate}, blocking=True)
+    assert entry.runtime_data.vacation is None
+    # Only Comfort Schedule thermostats are targets.
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(DOMAIN, "set_hold", {"entity_id": SOURCE, "heat": 60}, blocking=True)
+
+
+async def test_lone_temperature_while_shown_off_follows_the_mode_that_comes_back(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    climate = _entity(hass, entry, "climate")
+    attributes = dict(hass.states.get(SOURCE).attributes)
+    hass.states.async_set(SOURCE, "cool", attributes)
+    await hass.async_block_till_done()
+    hass.states.async_set(SOURCE, "off", attributes)
+    await hass.async_block_till_done()
+    assert hass.states.get(climate).state == "off"
+    await hass.services.async_call(
+        "climate", "set_temperature", {"entity_id": climate, "temperature": 76}, blocking=True
+    )
+    await hass.async_block_till_done()
+    hold = entry.runtime_data.hold
+    assert hold is not None and hold.cool == 76 and hold.heat == 68
+
+
 async def test_set_points_must_be_numbers(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     climate = _entity(hass, entry, "climate")
     calls = (
@@ -598,7 +740,7 @@ async def test_presence(hass: HomeAssistant, entry: MockConfigEntry) -> None:
 
 async def test_filter_button(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     controller = entry.runtime_data
-    controller.filter_offset = -301 * 3600  # pretend 301 hours have run
+    controller.runtime.filter_seconds = 301 * 3600  # pretend 301 hours have run
     controller._check_filter()
     await hass.async_block_till_done()
     assert hass.states.get(_entity(hass, entry, "filter_due")).state == "on"
@@ -623,8 +765,11 @@ async def test_diagnostics(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     assert diag["source"]["entity_id"] == SOURCE
     assert diag["source"]["native_heat_cool"] is False
     assert diag["schedule"][0][0]["label"] == "Home"
-    assert diag["status"] == "schedule"
+    assert diag["options"]["away_heat"] == "**REDACTED**"
     assert isinstance(diag["recent_writes"], list)
+    # With presence set up, status is hidden at home too, so the redaction doesn't mark Away.
+    home = diag
+    assert home["status"] == "**REDACTED**" and home["desired"] == "**REDACTED**"
     entry.runtime_data.away = True  # whether the house is empty is who is home, too
     diag = await async_get_config_entry_diagnostics(hass, entry)
     assert diag["status"] == "**REDACTED**" and diag["desired"] == "**REDACTED**"
@@ -639,6 +784,71 @@ async def test_unload(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     registry = ir.async_get(hass)
     assert registry.async_get_issue(DOMAIN, f"filter_due_{entry.entry_id}") is None
     assert registry.async_get_issue(DOMAIN, f"hvac_slowdown_{entry.entry_id}_heat") is None
+
+
+async def test_actions_keep_working_after_another_entry_unloads(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    hass.states.async_set(
+        "climate.bedroom",
+        "heat",
+        {"hvac_modes": ["off", "heat"], "hvac_action": "idle", "current_temperature": 65, "temperature": 65,
+         "min_temp": 45, "max_temp": 95},
+    )
+    extra = MockConfigEntry(
+        domain=DOMAIN,
+        title="Bedroom Comfort",
+        unique_id="climate.bedroom",
+        data={"climate_entity": "climate.bedroom", "initial_schedule": WEEK},
+        options={"cooling_enabled": False},
+    )
+    extra.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(extra.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(extra.entry_id)
+    await hass.async_block_till_done()
+    end = dt_util.now() + timedelta(days=2)
+    await hass.services.async_call(
+        DOMAIN, "set_vacation",
+        {"entity_id": _entity(hass, entry, "climate"), "end": end.isoformat(), "heat": 60, "cool": 82},
+        blocking=True,
+    )
+    assert entry.runtime_data.vacation is not None
+    # The unloaded one is named clearly, and the services are still there with nothing left to run them.
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.services.has_service(DOMAIN, "set_vacation")
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(
+            DOMAIN, "cancel_vacation", {"entity_id": _entity(hass, entry, "climate")}, blocking=True
+        )
+
+
+async def test_actions_need_control_permission(
+    hass: HomeAssistant, entry: MockConfigEntry, hass_read_only_user
+) -> None:
+    climate = _entity(hass, entry, "climate")
+    with pytest.raises(Unauthorized):
+        await hass.services.async_call(
+            DOMAIN, "cancel_vacation", {"entity_id": climate}, blocking=True,
+            context=Context(user_id=hass_read_only_user.id),
+        )
+    with pytest.raises(UnknownUser):
+        await hass.services.async_call(
+            DOMAIN, "cancel_vacation", {"entity_id": climate}, blocking=True,
+            context=Context(user_id="no-such-user"),
+        )
+    # "all" quietly leaves out what the user can't control.
+    await hass.services.async_call(
+        DOMAIN, "cancel_vacation", {"entity_id": "all"}, blocking=True,
+        context=Context(user_id=hass_read_only_user.id),
+    )
+
+
+async def test_reload_keeps_the_runtime_saved_just_before_it(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    today = dt_util.now().date().isoformat()
+    entry.runtime_data.runtime.days[today] = {"heat": 123.0, "cool": 0.0}
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.runtime.days[today]["heat"] >= 123.0
 
 
 async def test_next_change_when_the_clocks_go_back(hass: HomeAssistant) -> None:
@@ -660,3 +870,33 @@ async def test_next_change_when_the_clocks_go_back(hass: HomeAssistant) -> None:
     spring = [[Period(0, 62, 80, "Night"), Period(150, 68, 76, "Morning")]] * 7
     when, period = next_change(spring, datetime(2026, 3, 8, 1, 0, tzinfo=tz))
     assert period.label == "Morning" and dt_util.as_utc(when) > dt_util.as_utc(datetime(2026, 3, 8, 1, 59, tzinfo=tz))
+
+
+async def test_renamed_source_thermostat_is_followed(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    registry = er.async_get(hass)
+    source = registry.async_get_or_create("climate", "test", "hallway_uid", suggested_object_id="hallway")
+    hass.states.async_set(source.entity_id, "heat", dict(hass.states.get(SOURCE).attributes))
+    await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "climate_entity": source.entity_id}, unique_id=source.entity_id
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.data["climate_registry_id"] == source.id  # remembered at setup
+
+    # Renamed while loaded: data and unique id follow, the entry reloads, the schedule is still there.
+    new_id = "climate.hall"
+    registry.async_update_entity(source.entity_id, new_entity_id=new_id)
+    hass.states.async_set(new_id, "heat", dict(hass.states.get(SOURCE).attributes))
+    await hass.async_block_till_done()
+    assert entry.data["climate_entity"] == new_id and entry.unique_id == new_id
+    climate = hass.states.get(_entity(hass, entry, "climate"))
+    assert climate.state != "unavailable" and climate.attributes["schedule"][0][0]["label"] == "Home"
+
+    # Renamed while not loaded: setup catches up first.
+    await hass.config_entries.async_unload(entry.entry_id)
+    registry.async_update_entity(new_id, new_entity_id="climate.hallway_main")
+    hass.states.async_set("climate.hallway_main", "heat", dict(hass.states.get(SOURCE).attributes))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.data["climate_entity"] == "climate.hallway_main" and entry.unique_id == "climate.hallway_main"

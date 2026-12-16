@@ -68,10 +68,45 @@
     return `${d.toLocaleDateString(lang, { month: "short", day: "numeric", ...zone(hass) })}, ${d.toLocaleTimeString(lang, { hour: "numeric", minute: "2-digit", hour12: hour12(hass), ...zone(hass) })}`;
   }
 
-  // A Date as a datetime-local input value (local time, to the minute).
-  const localInput = (d) => {
+  // The wall clock of `tz` at time `t`, as ms since the epoch read as if it were UTC (null for a zone
+  // this browser doesn't know).
+  const inputFormats = new Map();
+  function zoneWall(tz, t) {
+    try {
+      if (!inputFormats.has(tz)) {
+        inputFormats.set(tz, new Intl.DateTimeFormat("en-US", { timeZone: tz, year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", hourCycle: "h23" }));
+      }
+      const p = Object.fromEntries(inputFormats.get(tz).formatToParts(new Date(t)).map((x) => [x.type, Number(x.value)]));
+      return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute);
+    } catch (e) {
+      inputFormats.delete(tz);
+      return null;
+    }
+  }
+
+  // A Date as a datetime-local input value (to the minute), in the time zone the card shows
+  // moments in (see zone), or the browser's own.
+  const localInput = (d, hass) => {
+    const tz = zone(hass).timeZone;
+    const wall = tz ? zoneWall(tz, d.getTime()) : null;
+    if (wall !== null) return new Date(wall).toISOString().slice(0, 16);
     const t = new Date(d.getTime() - d.getTimezoneOffset() * 60e3);
     return t.toISOString().slice(0, 16);
+  };
+
+  // A datetime-local input value back to a Date, read in the same zone localInput wrote it in.
+  const parseInput = (s, hass) => {
+    const tz = zone(hass).timeZone;
+    const m = tz && /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(s || "");
+    if (m && zoneWall(tz, 0) !== null) {
+      const wall = Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5]);
+      // Zone's offset at that wall time: guess it from the wall time read as UTC, then once more
+      // from the result (the guess can be on the other side of a daylight saving change).
+      let t = wall - (zoneWall(tz, wall) - wall);
+      t = wall - (zoneWall(tz, t) - t);
+      return new Date(t);
+    }
+    return new Date(s);
   };
 
   // Keep heat at least `db` below cool, pushing whichever side the user didn't touch.
@@ -1054,6 +1089,16 @@
       return 7 + (this._config?.show_runtime ? 1 : 0);
     }
 
+    // The card now follows another thermostat: what was being set for the old one must not be sent to it.
+    _configEntityChanged() {
+      clearTimeout(this._sendTimer);
+      this._pending = null;
+      this._drag = null;
+      this._holdNow = null;
+      this._refocus = null;
+      this._cooling = undefined;
+    }
+
     // ---------------------------------------------------------------- dragging the range bar
 
     _pointerDown(e) {
@@ -1137,6 +1182,7 @@
       const a = this.stateObj.attributes;
       const unit = this._hass.config.unit_system.temperature;
       const step = num(a.target_temp_step) || (unit === "°C" ? 0.5 : 1);
+      if (!this._drag) return; // the card was pointed at another thermostat mid-drag
       const { side, toTemp } = this._drag;
       const value = Math.round(toTemp(ev) / step) * step;
       if (!Number.isFinite(value)) return; // never send a non-number
@@ -1149,7 +1195,7 @@
       // Pressing or nudging a handle without moving it off its value isn't a change: don't
       // start a (pending) hold for it.
       if (!this._pending && g.heat === num(a.heat_setpoint) && (a.cooling_enabled === false || g.cool === num(a.cool_setpoint))) return;
-      this._pending = { heat: g.heat, cool: g.cool };
+      this._pending = { heat: g.heat, cool: g.cool, entity: this._config.entity };
       this._msg = g.note;
       this._updateBand();
     }
@@ -1300,8 +1346,8 @@
       const cool = v ? v.cool : f ? 28 : 82;
       const step = f ? 0.5 : 1;
       // What was typed wins (the form is redrawn when a message shows).
-      const d = { start: localInput(start), end: localInput(end), heat: fmtTemp(heat), cool: fmtTemp(cool), ...draft };
-      return `<form class="vac" aria-label="Vacation" onsubmit="return false" data-start="${esc(localInput(start))}">
+      const d = { start: localInput(start, this._hass), end: localInput(end, this._hass), heat: fmtTemp(heat), cool: fmtTemp(cool), ...draft };
+      return `<form class="vac" aria-label="Vacation" onsubmit="return false" data-start="${esc(localInput(start, this._hass))}">
           <div class="vh"><ha-icon icon="mdi:bag-suitcase-outline"></ha-icon>Vacation</div>
           <label><span>From</span><input type="datetime-local" name="start" value="${esc(d.start)}"></label>
           <label><span>Until</span><input type="datetime-local" name="end" value="${esc(d.end)}"></label>
@@ -1319,7 +1365,7 @@
       const form = this.shadowRoot.querySelector(".pop form.vac");
       if (!form) return undefined;
       const val = (n) => form.elements[n]?.value;
-      const start = new Date(val("start")), end = new Date(val("end"));
+      const start = parseInput(val("start"), this._hass), end = parseInput(val("end"), this._hass);
       const a = this.stateObj.attributes;
       const cooling = a.cooling_enabled !== false;
       const heat = Number(val("heat")), cool = cooling ? Number(val("cool")) : null;
@@ -1418,7 +1464,10 @@
       const mode = st.state;
       const unit = hass.config.unit_system.temperature;
       const unavailable = mode === "unavailable" || mode === "unknown";
-      const cooling = a.cooling_enabled !== false;
+      // While unavailable the attributes are gone (cooling_enabled too): keep the tiles as last
+      // drawn, or heat only if the card never saw it available.
+      const cooling = unavailable && a.cooling_enabled === undefined ? !!this._cooling : a.cooling_enabled !== false;
+      if (!unavailable) this._cooling = cooling;
       const heat = this._pending ? this._pending.heat : num(a.heat_setpoint);
       const cool = this._pending ? this._pending.cool : (num(a.cool_setpoint) ?? num(a.max_temp));
       const cur = num(a.current_temperature);
@@ -1435,15 +1484,16 @@
       // Many thermostats report whole degrees and wait until the room is a bit past the set point,
       // so "70° with heat at 71°" can stay idle for a while; say so instead of just "Idle".
       const side = a.device_mode || mode; // the real thermostat's Heat or Cool side
-      const settled = !unavailable && !this._pending && cur !== null && action !== "heating" && action !== "cooling";
+      // A thermostat that reports no action at all (no hvac_action) can't be called idle.
+      const settled = !unavailable && !this._pending && cur !== null && (action === "idle" || action === "off");
       let waiting = null;
       if (settled && useH && cur < heat) {
         waiting = side === "cool"
-          ? { cls: "heat", icon: "mdi:fire", pill: "Switching to heat", hint: "Switching the thermostat to Heat…" }
+          ? { cls: "heat", icon: "mdi:fire", pill: "Waiting to heat", hint: `The thermostat switches to Heat once the room is a bit below ${fmtTemp(heat)}°` }
           : { cls: "heat", icon: "mdi:fire", pill: "Waiting to heat", hint: `Heat starts once the room is a bit below ${fmtTemp(heat)}°` };
       } else if (settled && useC && cur > cool) {
         waiting = side === "heat"
-          ? { cls: "cool", icon: "mdi:snowflake", pill: "Switching to cool", hint: "Switching the thermostat to Cool…" }
+          ? { cls: "cool", icon: "mdi:snowflake", pill: "Waiting to cool", hint: `The thermostat switches to Cool once the room is a bit above ${fmtTemp(cool)}°` }
           : { cls: "cool", icon: "mdi:snowflake", pill: "Waiting to cool", hint: `Cooling starts once the room is a bit above ${fmtTemp(cool)}°` };
       }
 
@@ -1463,6 +1513,12 @@
           ? [`waiting ${waiting.cls}`, waiting.icon, waiting.pill]
           : action === "fan"
           ? ["fan", "mdi:fan", "Fan only"]
+          : action === "preheating"
+          ? ["heating", "mdi:fire", `Preheating to ${fmtTemp(heat)}°`]
+          : action === "defrosting"
+          ? ["heating", "mdi:snowflake-melt", "Defrosting"]
+          : action === "drying"
+          ? ["", "mdi:water-percent", "Drying"]
           : unavailable
           ? ["", "mdi:alert-circle-outline", "Unavailable"]
           : ["", "", idle];
@@ -1587,7 +1643,8 @@
       const tapToStep = noButtons && !dial && compact;
       const target = (side) => {
         const on = side === "heat" ? useH : useC;
-        const v = side === "heat" ? heat : cool;
+        // `cool` falls back to max_temp as a stand-in; only a real cool set point is shown.
+        const v = side === "heat" ? heat : coolKnown || this._pending ? cool : null;
         const name = side === "heat" ? "Heat to" : "Cool to";
         const inner = `<ha-icon icon="${side === "heat" ? "mdi:fire" : "mdi:snowflake"}"></ha-icon><span class="tv">${fmtTemp(v)}°</span>`;
         if (noButtons) {
@@ -1724,7 +1781,7 @@
             this._pop.form = true;
             // The form's own "From" moves on a minute at a time for a running vacation. Keep the
             // value it opened with, to tell later whether the user touched it.
-            this._pop.start = localInput(this._vacFrom(a));
+            this._pop.start = localInput(this._vacFrom(a), this._hass);
           }
           this._focusAfterPaint(".pop input[name=end]");
           return undefined;
@@ -1739,7 +1796,9 @@
           const value = el.dataset.v;
           this._closePop();
           if (value === "pause") this._call(DOMAIN, "pause_schedule");
-          else if (value !== this._holdKind(a)) this._call(DOMAIN, "set_hold", { duration: value });
+          // A timed length counts from now, so picking the ticked one again restarts it; the
+          // open-ended ones have nothing to restart.
+          else if (value === "120" || value === "240" || value !== this._holdKind(a)) this._call(DOMAIN, "set_hold", { duration: value });
           return undefined;
         }
         default: return undefined;
@@ -1938,6 +1997,8 @@
       if (action === "heating" || action === "cooling") {
         const verb = action === "heating" ? "heating" : "cooling";
         parts.push(minutes ? `${verb} for ${fmtDur(minutes / 60)}` : `${verb} now`);
+      } else if (action === "preheating" || action === "defrosting" || action === "drying") {
+        parts.push(action);
       } else if (a.last_run && a.last_run.end) {
         parts.push(`last ${a.last_run.kind === "cool" ? "cooled" : "heated"} ${fmtWhen(this._hass, a.last_run.end)}`);
       }
@@ -2060,7 +2121,7 @@
       if (side === "heat") heat += dir * step;
       else cool += dir * step;
       const g = guard(heat, cool, side, a.cooling_enabled === false ? 0 : num(a.deadband) ?? 3, num(a.min_temp) ?? 40, num(a.max_temp) ?? 95);
-      this._pending = { heat: g.heat, cool: g.cool };
+      this._pending = { heat: g.heat, cool: g.cool, entity: this._config.entity };
       this._toast(g.note);
       // The thermostat is battery powered: wait for the taps to stop, then send once.
       clearTimeout(this._sendTimer);
@@ -2070,6 +2131,10 @@
     _send() {
       const p = this._pending;
       if (!p) return;
+      if (p.entity !== this._config.entity) { // set for a thermostat the card no longer shows
+        this._pending = null;
+        return;
+      }
       const sent = p;
       const now = this.stateObj.attributes;
       const cooling = now.cooling_enabled !== false;
@@ -2317,7 +2382,7 @@
 
     _labelTyped(el) {
       const sel = this._sel;
-      if (!sel) return;
+      if (!sel || this._unavailable()) return;
       if (!this._draft) this._draft = JSON.parse(JSON.stringify(this.stateObj.attributes.schedule || []));
       const p = this._draft[sel.d]?.[sel.i];
       if (!p) return;
@@ -2363,6 +2428,7 @@
       const bar = grip.closest(".bar");
       const grid = this.shadowRoot.querySelector(".grid");
       const pill = this.shadowRoot.querySelector(".dragtime");
+      if (this._unavailable()) return;
       const day = this._week()[this._sel.d];
       const b = grip.dataset.edge === "start" ? this._sel.i : this._sel.i + 1; // block whose start moves
       const endOf = (k) => (k + 1 < day.length ? day[k + 1].start : 1440);
@@ -2421,6 +2487,12 @@
       return this._draft || this.stateObj?.attributes?.schedule || [];
     }
 
+    // The thermostat is unavailable: HA drops the entity's extra attributes (schedule, cooling,
+    // deadband, label colors), so an open draft can't be edited or saved safely until it's back.
+    _unavailable() {
+      return ["unavailable", "unknown"].includes(this.stateObj?.state);
+    }
+
     _labelColors() {
       return this._draftColors || this.stateObj.attributes.label_colors || {};
     }
@@ -2432,6 +2504,8 @@
 
     // `defer`: apply it but leave the redraw to _flush (the label, see _pressing).
     _edit(fn, msg = "", defer = false) {
+      // A drag's redraw was held back; show the offline state instead of the dragged layout.
+      if (this._unavailable()) return this._render();
       const before = this._draftKey();
       if (!this._draft) this._draft = JSON.parse(JSON.stringify(this.stateObj.attributes.schedule || []));
       fn(this._draft);
@@ -2491,7 +2565,9 @@
         this._sel = { d: today, i };
       }
       const a = this.stateObj.attributes;
-      const cooling = a.cooling_enabled !== false;
+      // While unavailable the attributes are gone: go by the draft (a heat-only schedule has no cool values).
+      const offline = this._unavailable();
+      const cooling = offline ? week.some((day) => day.some((q) => num(q.cool) !== null)) : a.cooling_enabled !== false;
 
       const editing = !!this._editing;
       const nowPct = (nowMin / 1440) * 100;
@@ -2598,7 +2674,7 @@
         : inh ? (inh.from ? `${MODE_LABELS[runs]} from ${inh.from.label}` : `Mode now: ${MODE_LABELS[runs]}`)
         : `If set to ${side}`);
 
-      const editor = `<div class="editor">
+      const editor = `<fieldset class="ro" style="border:0;margin:0;padding:0;min-width:0" ${offline ? "disabled" : ""}><div class="editor">
         <div class="ehead">
           <div class="title"><span class="swatch" style="--bc:${this._labelColor(p.label)}"></span>${DAYS[d]} · ${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</div>
           <div class="actions">
@@ -2651,7 +2727,7 @@
           ${copyDay ? "" : `<button class="btn" data-action="copy-label" ${sameLabel ? "" : "disabled"}
             title="Copy the temperatures, mode and fan to every other “${esc(p.label)}” block, keeping their times">All “${esc(p.label)}” (${sameLabel})</button>`}
         </div>
-      </div>`;
+      </div></fieldset>`;
 
       const nxt = a.next_period
         ? `Next change ${esc(fmtWhen(hass, a.next_change))} → ${esc(a.next_period.label)} ${fmtTemp(a.next_period.heat)}${cooling ? `–${fmtTemp(a.next_period.cool)}` : ""}°`
@@ -2659,12 +2735,14 @@
 
       // Shown while editing; stays the same size whether or not anything has changed.
       const dirty = !!this._draft;
-      const stateText = this._msg
+      const stateText = offline
+        ? `<span class="state" role="status">${esc(this._config.name || a.friendly_name || this._config.entity)} is unavailable right now. Editing resumes when it is back.</span>`
+        : this._msg
         ? `<span class="state toast" role="status">${esc(this._msg)}</span>`
         : `<span class="state" role="status">${dirty ? "Unsaved changes" : "No changes yet"}</span>`;
       const savebar = `<div class="savebar ${dirty ? "dirty" : ""}">${stateText}<span class="actions">
           <button class="btn" data-action="cancel">Cancel</button>
-          <button class="btn primary" data-action="save" ${dirty ? "" : "disabled"}>Save schedule</button></span></div>`;
+          <button class="btn primary" data-action="save" ${dirty && !offline ? "" : "disabled"}>Save schedule</button></span></div>`;
       // Outside the editor, brief messages ("Schedule saved") replace the subtitle for a
       // moment instead of adding a line, so the card keeps its height.
       // (With the subtitle hidden, the message still shows there briefly.)
@@ -2715,11 +2793,14 @@
       const adjust = (side, dir) =>
         this._edit((w) => {
           const p = w[d][i];
-          if (this.stateObj.attributes.cooling_enabled === false) {
+          // A heat-only block (no cool value to guard against) only ever moves its heat.
+          if (this.stateObj.attributes.cooling_enabled === false || num(p.cool) === null) {
+            if (side === "cool") return;
             p.heat = Math.max(lo, Math.min(hi, round1(p.heat + dir * step)));
             return;
           }
           const g = guard(side === "heat" ? p.heat + dir * step : p.heat, side === "cool" ? p.cool + dir * step : p.cool, side, db, lo, hi);
+          if (!Number.isFinite(g.heat) || !Number.isFinite(g.cool)) return;
           p.heat = g.heat;
           p.cool = g.cool;
           this._pendingNote = g.note;
@@ -2745,8 +2826,11 @@
         case "lcolor": {
           // Colors belong to the label, so every block with this label changes together.
           const label = this._week()[this._sel.d][this._sel.i].label;
+          // Seed from the real colors only: never from a stand-in {}, which would drop the others on Save.
+          const real = this._draftColors || this.stateObj.attributes.label_colors;
+          if (!real) return undefined;
           return this._edit(() => {
-            this._draftColors = { ...this._labelColors() };
+            this._draftColors = { ...real };
             if (el.dataset.c) this._draftColors[label] = el.dataset.c;
             else delete this._draftColors[label];
           }, el.dataset.c ? `“${label}” color set` : `“${label}” back to its default color`);
@@ -2841,7 +2925,7 @@
 
     _save() {
       const schedule = this._draft;
-      if (!schedule) return;
+      if (!schedule || this._unavailable()) return;
       this._hass
         .callService(DOMAIN, "set_schedule", {
           entity_id: this._config.entity,
@@ -3032,7 +3116,7 @@
       const changed = src && src.last_updated !== this._srcUpdated;
       const age = Date.now() - (this._fetchedAt || 0);
       // After a failed load there's no _hist: wait before asking again instead of retrying on every update.
-      if ((!this._hist && age > 30e3) || age > 5 * 60e3 || (changed && age > 60e3)) {
+      if (((!this._hist || this._histErr) && age > 30e3) || age > 5 * 60e3 || (changed && age > 60e3)) {
         this._srcUpdated = src?.last_updated;
         this._fetch(a.source_entity);
       }
@@ -3070,12 +3154,16 @@
     }
 
     // Outdoor temperature history, from a sensor's state or a weather entity's attribute.
-    _outdoorPts(rows, start, isWeather) {
+    // Values are converted from the entity's own unit to the system's when they differ (°C / °F).
+    _outdoorPts(rows, start, isWeather, from) {
       const pts = [];
+      const to = this._hass.config.unit_system.temperature;
+      const conv = from === "°C" && to === "°F" ? (c) => c * 1.8 + 32 : from === "°F" && to === "°C" ? (f) => (f - 32) / 1.8 : (x) => x;
       let attrs = {};
       for (const r of rows || []) {
         if (r.a) attrs = r.a;
-        const v = num(isWeather ? attrs.temperature : r.s);
+        let v = num(isWeather ? attrs.temperature : r.s);
+        if (v !== null) v = conv(v);
         if (v !== null) pts.push({ t: Math.max(start, (r.lu ?? r.lc ?? 0) * 1000), v });
       }
       return pts;
@@ -3204,7 +3292,12 @@
         const p = periods[k];
         // The block ends at the next one's start, or at midnight (1440), on the clock at home.
         const nextMin = k + 1 < periods.length ? periods[k + 1].start : 1440;
-        const next = t - (t % 60e3) + (nextMin - minute) * 60e3;
+        let next = t - (t % 60e3) + (nextMin - minute) * 60e3;
+        // Wall minutes aren't elapsed minutes across a clock change: read the clock at `next`
+        // and move it by however far it is from the wanted time.
+        const at = homeClock(this._hass, next);
+        const diff = ((at.day - day + 7) % 7) * 1440 + at.minute - nextMin;
+        if (diff && Math.abs(diff) <= 120) next -= diff * 60e3;
         const segEnd = Math.min(end, Math.max(next, t + 60e3));
         const last = segs[segs.length - 1];
         if (last && last.label === p.label && last.heat === p.heat && last.cool === p.cool) last.t1 = segEnd;
@@ -3249,8 +3342,9 @@
             target: num(attrs.temperature),
           });
         }
-        const outdoor = outdoorId ? this._outdoorPts(res && res[outdoorId], start.getTime(), outdoorId.startsWith("weather.")) : [];
-        nextHist = { entity, source, start: start.getTime(), end: end.getTime(), pts, outdoor };
+        const oa = (outdoorId && this._hass.states[outdoorId]?.attributes) || {};
+        const outdoor = outdoorId ? this._outdoorPts(res && res[outdoorId], start.getTime(), outdoorId.startsWith("weather."), outdoorId.startsWith("weather.") ? oa.temperature_unit : oa.unit_of_measurement) : [];
+        nextHist = { entity, source, hours, start: start.getTime(), end: end.getTime(), pts, outdoor };
       } catch (err) {
         nextError = err?.message || String(err);
       }
@@ -3282,7 +3376,10 @@
       if (h && (h.entity !== this._config.entity || h.source !== source)) {
         return this._chartBox(`<div class="empty">Loading history…</div>`);
       }
-      if (!h || !h.pts.length) return this._chartBox(`<div class="empty">${esc(this._histErr || "Loading history…")}</div>`);
+      if (!h) return this._chartBox(`<div class="empty">${esc(this._histErr || "Loading history…")}</div>`);
+      // A range switch that failed: the old chart is for another window, so say so instead of drawing it.
+      if (this._histErr && h.hours !== this._hoursNow()) return this._chartBox(`<div class="empty">${esc(this._histErr)}</div>`);
+      if (!h.pts.length) return this._chartBox(`<div class="empty">No history recorded for this thermostat. Check that the recorder keeps its entities.</div>`);
       const hass = this._hass;
       // Card content width (host width minus ha-card's 16px padding on each side).
       const hostWidth = Math.round(this.getBoundingClientRect().width) || this._width || 560;
@@ -3443,17 +3540,26 @@
           : warningsOff
             ? `<ha-icon icon="mdi:bell-off-outline"></ha-icon>Not watching`
             : `<ha-icon icon="mdi:check-circle-outline"></ha-icon>Normal`;
+      // While a problem is open, the time and change are the ones the warning measured (they also
+      // hold the numbers after the run has ended).
+      const warned = health.problem && health.warn_minutes !== null && health.warn_minutes !== undefined;
+      const shownProgress = warned && health.warn_change !== null && health.warn_change !== undefined ? Number(health.warn_change) : progress;
+      const shownMinutes = warned ? health.warn_minutes : health.run_minutes || 0;
+      const sign = shownProgress !== null ? `${shownProgress >= 0 ? "+" : ""}${shownProgress}${unit}` : "";
       let what;
       if (running) {
-        const sign = progress !== null ? `${progress >= 0 ? "+" : ""}${progress}${unit} so far` : "";
-        what = `${verb} for ${fmtDur((health.run_minutes || 0) / 60)}${sign ? ` · ${sign}` : ""}`;
+        what = `${verb} for ${fmtDur(shownMinutes / 60)}${sign ? ` · ${sign} so far` : ""}`;
+      } else if (warned) {
+        const ranVerb = a.last_run && a.last_run.kind === "cool" ? "Cooled" : "Heated";
+        what = `Idle · ${ranVerb} for ${fmtDur(shownMinutes / 60)}${sign ? ` · ${sign}` : ""}`;
       } else if (a.last_run && a.last_run.end) {
         what = `Idle · last ${a.last_run.kind === "cool" ? "cooled" : "heated"} ${fmtWhen(this._hass, a.last_run.end)}`;
       } else {
         what = "Idle";
       }
       const limit = running && !warningsOff ? `${health.action === "heating" ? rules.heat_minutes ?? 45 : rules.cool_minutes ?? 60} min limit` : "";
-      const choices = [...new Set([3, 12, 24, hours])].sort((m, n) => m - n);
+      const configured = Math.max(1, Math.min(24, Number(this._config.hours) || 3)); // as _hoursNow clamps it
+      const choices = [...new Set([3, 12, 24, configured])].sort((m, n) => m - n);
 
       // Runs getting slower than they used to, in similar weather.
       const learning = a.learning || {};

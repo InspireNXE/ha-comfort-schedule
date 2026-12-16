@@ -36,12 +36,16 @@ class HvacProblemSensor(ComfortEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         health = self.controller.health
+        detail = health.as_dict()
         return {
             "reason": health.problem,
             "run_minutes": health.run_minutes(),
             "temp_change": (round(p, 1) if (p := health.progress()) is not None else None),
             "action": health.action,
             "message": health.problem_detail.get("message"),
+            # The numbers in the message: it measures from the last set point move, not the run start.
+            "warn_minutes": detail["warn_minutes"],
+            "warn_change": detail["warn_change"],
         }
 
 

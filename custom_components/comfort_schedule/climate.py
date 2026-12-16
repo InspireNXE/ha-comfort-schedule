@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
-
-import voluptuous as vol
 
 from homeassistant.components.climate import (
     ATTR_CURRENT_HUMIDITY,
@@ -33,32 +30,10 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import entity_platform
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import ComfortConfigEntry
-from .const import (
-    ATTR_COOL,
-    ATTR_DURATION,
-    ATTR_END,
-    ATTR_HEAT,
-    ATTR_ID,
-    ATTR_SCHEDULE,
-    ATTR_START,
-    HOLD_CHOICES,
-    SERVICE_APPLY_SUGGESTION,
-    SERVICE_CANCEL_VACATION,
-    SERVICE_DISMISS_SUGGESTION,
-    SERVICE_FILTER_CHANGED,
-    SERVICE_PAUSE,
-    SERVICE_RESUME,
-    SERVICE_RESUME_WINDOW,
-    SERVICE_SET_HOLD,
-    SERVICE_SET_SCHEDULE,
-    SERVICE_SET_VACATION,
-)
 from .entity import ComfortEntity
 
 SUPPORTED_MODES = (HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL, HVACMode.HEAT_COOL)
@@ -80,50 +55,6 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     async_add_entities([ComfortClimate(entry)])
-
-    platform = entity_platform.async_get_current_platform()
-    platform.async_register_entity_service(
-        SERVICE_SET_SCHEDULE,
-        {
-            vol.Required(ATTR_SCHEDULE): vol.All(list, vol.Length(min=7, max=7)),
-            vol.Optional("label_colors"): dict,
-        },
-        "async_service_set_schedule",
-    )
-    platform.async_register_entity_service(
-        SERVICE_SET_HOLD,
-        {
-            vol.Optional(ATTR_HEAT): vol.Coerce(float),
-            vol.Optional(ATTR_COOL): vol.Coerce(float),
-            vol.Optional(ATTR_DURATION): vol.Any(
-                vol.In(HOLD_CHOICES), vol.All(vol.Coerce(int), vol.Range(min=1, max=10080))
-            ),
-        },
-        "async_service_set_hold",
-    )
-    platform.async_register_entity_service(SERVICE_RESUME, {}, "async_service_resume")
-    platform.async_register_entity_service(
-        SERVICE_RESUME_WINDOW, {}, "async_service_resume_window"
-    )
-    platform.async_register_entity_service(SERVICE_PAUSE, {}, "async_service_pause")
-    platform.async_register_entity_service(
-        SERVICE_SET_VACATION,
-        {
-            vol.Optional(ATTR_START): cv.datetime,
-            vol.Required(ATTR_END): cv.datetime,
-            vol.Required(ATTR_HEAT): vol.Coerce(float),
-            vol.Optional(ATTR_COOL): vol.Coerce(float),
-        },
-        "async_service_set_vacation",
-    )
-    platform.async_register_entity_service(SERVICE_CANCEL_VACATION, {}, "async_service_cancel_vacation")
-    platform.async_register_entity_service(SERVICE_FILTER_CHANGED, {}, "async_service_filter_changed")
-    platform.async_register_entity_service(
-        SERVICE_APPLY_SUGGESTION, {vol.Required(ATTR_ID): cv.string}, "async_service_apply_suggestion"
-    )
-    platform.async_register_entity_service(
-        SERVICE_DISMISS_SUGGESTION, {vol.Required(ATTR_ID): cv.string}, "async_service_dismiss_suggestion"
-    )
 
 
 class ComfortClimate(ComfortEntity, ClimateEntity):
@@ -219,7 +150,8 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
 
     @property
     def current_humidity(self) -> float | None:
-        return self._attrs.get(ATTR_CURRENT_HUMIDITY)
+        humidity = self._attrs.get(ATTR_CURRENT_HUMIDITY)
+        return humidity if humidity is not None else self.controller.humidity_level()
 
     @property
     def fan_modes(self) -> list[str] | None:
@@ -390,6 +322,9 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         if mode is not None:
             await self.async_set_hvac_mode(HVACMode(mode))
         mode = mode or self.hvac_mode
+        if mode == HVACMode.OFF:
+            # Shown Off (a window pause or virtual Off): a lone temperature belongs to the mode that comes back.
+            mode = self.controller.mode_behind_off()
         heat, cool = self.controller.setpoints()
         current = (heat, cool)
         changed: str | None = None
@@ -450,68 +385,3 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
         else:
             target = next((m for m in modes if m != HVACMode.OFF), HVACMode.OFF)
         await self.async_set_hvac_mode(target)
-
-    # ------------------------------------------------------------ integration services
-
-    async def async_service_set_schedule(
-        self, schedule: list[Any], label_colors: dict[str, str] | None = None
-    ) -> None:
-        try:
-            await self.controller.async_set_schedule(schedule, label_colors)
-        except ValueError as err:
-            raise ServiceValidationError(str(err)) from err
-
-    async def async_service_set_hold(
-        self,
-        heat: float | None = None,
-        cool: float | None = None,
-        duration: str | int | None = None,
-    ) -> None:
-        if not self.controller.cooling_enabled and cool is not None:
-            raise ServiceValidationError("Cooling is disabled for this Comfort Schedule")
-        changed = "heat" if heat is not None and cool is None else (
-            "cool" if cool is not None and heat is None else None
-        )
-        try:
-            await self.controller.async_set_hold(heat, cool, changed, duration)
-        except ValueError as err:
-            raise ServiceValidationError(str(err)) from err
-
-    async def async_service_resume(self) -> None:
-        await self.controller.async_resume()
-
-    async def async_service_resume_window(self) -> None:
-        try:
-            await self.controller.async_resume_window_pause()
-        except HomeAssistantError as err:
-            raise ServiceValidationError(str(err)) from err
-
-    async def async_service_pause(self) -> None:
-        await self.controller.async_pause()
-
-    async def async_service_set_vacation(
-        self, end: datetime, heat: float, cool: float | None = None, start: datetime | None = None
-    ) -> None:
-        try:
-            if self.controller.cooling_enabled and cool is None:
-                raise ValueError("A cooling set point is required while cooling is enabled")
-            if cool is None:
-                cool = self.controller.setpoints()[1]
-            await self.controller.async_set_vacation(end, heat, cool, start)
-        except ValueError as err:
-            raise ServiceValidationError(str(err)) from err
-
-    async def async_service_cancel_vacation(self) -> None:
-        await self.controller.async_cancel_vacation()
-
-    async def async_service_filter_changed(self) -> None:
-        await self.controller.async_filter_changed()
-
-    async def async_service_apply_suggestion(self, id: str) -> None:  # noqa: A002
-        try:
-            await self.controller.async_apply_suggestion(id)
-        except ValueError as err:
-            raise ServiceValidationError(str(err)) from err
-
-    async def async_service_dismiss_suggestion(self, id: str) -> None:  # noqa: A002
-        await self.controller.async_dismiss_suggestion(id)
