@@ -59,6 +59,7 @@ CONF_COLD_SNAP_BELOW = "cold_snap_below"
 CONF_COLD_SNAP_SETBACK = "cold_snap_setback"
 CONF_WINDOWS = "window_entities"
 CONF_WINDOW_DELAY = "window_delay"
+CONF_WINDOW_OPEN_DELAY = "window_open_delay"
 CONF_WINDOW_UNAVAILABLE = "window_unavailable_behavior"
 
 DEFAULT_HOLD = "next_period"
@@ -83,6 +84,7 @@ DEFAULT_COLD_SNAP_SETBACK = {"°F": 3.0, "°C": 1.5}
 # Warn when runs get this much slower (percent) than they used to be (0 turns it off).
 DEFAULT_TREND_DROP = 25
 DEFAULT_WINDOW_DELAY = 2.0
+DEFAULT_WINDOW_OPEN_DELAY = 0.0
 
 WINDOW_LAST_KNOWN = "last_known"
 WINDOW_CLOSED = "closed"

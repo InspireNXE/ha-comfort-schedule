@@ -423,6 +423,7 @@ async def run():
     await run_packet21()
     await run_packet22()
     await run_packet23()
+    await run_window_open_delay()
 
 
 # --- Packet 23: a reconfigured entry (new source thermostat) starts without the old thermostat's stored state.
@@ -3189,3 +3190,208 @@ async def run_packet22():
     hass.states_map[SRC] = State("heat", {**old.attributes, "min_temp": 42, "max_temp": 90}); c._source_changed(Event({"old_state": gone, "new_state": hass.states_map[SRC]})); await settle(hass)
     check("P5B-2: ...and the real limits clamp it once seen", c.vacation["heat"] == 42.0 and c.vacation["cool"] == 90.0, c.vacation)
     CLOCK["now"] = saved_now
+
+
+# --- Packet 26 (issue #15): wait after a contact opens before pausing.
+async def run_window_open_delay():
+    import json
+    saved_now = CLOCK["now"]
+    def mode_of(h): return h.states_map[SRC].state
+    def off_sent(h): return [call for call in h.calls if call[0] == "set_hvac_mode"]
+    def contact(h, c, value, eid="binary_sensor.w"):
+        h.states_map[eid] = State(value, {}); c._update_windows()
+    wo = {"window_entities": ["binary_sensor.w"], "window_delay": 0, "window_open_delay": 5}
+    closed = {"binary_sensor.w": State("off", {})}
+    day = [{"start": 0, "heat": 68, "cool": 74, "label": "Home"}]
+    async def make(entry_id, options=None, states=None):
+        return await feature_make({**wo, **(options or {})}, states=states or dict(closed), entry_id=entry_id)
+    async def restart(saved, state="heat", options=None, states=None, entry_id="wod-r"):
+        h = Hass(["off", "heat", "cool"])
+        h.states_map[SRC] = State(state, h.states_map[SRC].attributes)
+        h.states_map.update(states if states is not None else closed)
+        e = types.SimpleNamespace(entry_id=entry_id, title="Feat", options={"deadband": 3, **{**wo, **(options or {})}},
+                                  data={"climate_entity": SRC, "initial_schedule": [day for _ in range(7)]})
+        cc = controller_mod.ComfortController(h, e); h.controller = cc
+        async def stored(): return saved
+        cc._store.async_load = stored
+        await cc.async_load(); cc.async_start(); await settle(h)
+        return h, cc
+    timers = []
+    real_track = controller_mod.async_track_point_in_time
+    controller_mod.async_track_point_in_time = lambda hass, cb, when: (timers.append((cb, when)), (lambda: None))[1]
+    try:
+        # A contact opens: the wait starts and nothing is touched; the schedule keeps running.
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod1")
+        opened_at = CLOCK["now"]
+        hass.calls.clear(); timers.clear()
+        contact(hass, c, "on"); await settle(hass)
+        check("P26: a contact opens: waiting, not paused", c._window_phase == "pending" and not c.window_suppressed, c._window_phase)
+        check("P26: ...nothing is sent and the thermostat stays on", not hass.calls and mode_of(hass) == "heat", (hass.calls, mode_of(hass)))
+        check("P26: ...the status is still the schedule's", c.status() == "schedule", c.status())
+        check("P26: ...the pause is due after the wait", c._window_pause_at == opened_at + timedelta(minutes=5), c._window_pause_at)
+        check("P26: ...a timer is set for then", any(when == opened_at + timedelta(minutes=5) for _, when in timers), [w for _, w in timers])
+        info = c.window_info()
+        check("P26: the window attribute shows the phase and when the pause is due",
+              info["phase"] == "pending" and info["pause_at"] == (opened_at + timedelta(minutes=5)).isoformat(), info)
+        saved = json.loads(json.dumps(c._data_to_save()))
+        check("P26: the wait is saved", saved["window_phase"] == "pending" and saved["window_pause_at"] == info["pause_at"], saved["window_phase"])
+
+        # Opens and closes inside the wait: never touched.
+        advance(2); contact(hass, c, "off"); await settle(hass)
+        check("P26: closed inside the wait: nothing was paused", c._window_phase is None and c._window_pause_at is None and not c.window_suppressed, c._window_phase)
+        check("P26: ...no writes at all", not hass.calls and mode_of(hass) == "heat", hass.calls)
+        check("P26: ...and the saved wait is gone", c._data_to_save()["window_phase"] is None and c._data_to_save()["window_pause_at"] is None)
+        check("P26: ...the timer is dropped", c._window_timer_unsub is None)
+        advance(10); c._window_timer(None); await settle(hass)
+        check("P26: ...a late timer does nothing", c._window_phase is None and not hass.calls, (c._window_phase, hass.calls))
+
+        # Still open when the wait ends: paused as an immediate open would, with the snapshot taken then.
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod2")
+        contact(hass, c, "on"); await settle(hass)
+        advance(2); hass.set_source("cool"); await settle(hass)
+        check("P26: a change made during the wait is left alone", mode_of(hass) == "cool" and c._window_phase == "pending", (mode_of(hass), c._window_phase))
+        advance(3.1); c._window_timer(None); await settle(hass)
+        check("P26: still open when the wait ends: paused", c._window_phase == "open" and c.window_suppressed and mode_of(hass) == "off", (c._window_phase, mode_of(hass)))
+        check("P26: ...with what was in force at that moment to come back to", (c._window_restore or {}).get("mode") == "cool", c._window_restore)
+        check("P26: ...and the wait is cleared", c._window_pause_at is None and c._window_delay_started is None)
+        contact(hass, c, "off"); await settle(hass)
+        check("P26: ...closing brings that back", mode_of(hass) == "cool" and c._window_phase is None, (mode_of(hass), c._window_phase))
+
+        # A second contact during the wait does not restart it; either one holds the pause.
+        at(2026, 9, 24, 12, 0)
+        two = {"window_entities": ["binary_sensor.w", "binary_sensor.w2"]}
+        hass, c, _ = await make("wod3", two, {**closed, "binary_sensor.w2": State("off", {})})
+        hass.calls.clear(); contact(hass, c, "on"); await settle(hass)
+        first = c._window_pause_at
+        advance(2); contact(hass, c, "on", "binary_sensor.w2"); await settle(hass)
+        check("P26: a second contact during the wait doesn't restart it", c._window_phase == "pending" and c._window_pause_at == first and not hass.calls, (c._window_pause_at, first))
+        contact(hass, c, "off"); await settle(hass)
+        check("P26: ...the first closing leaves it waiting", c._window_phase == "pending" and c._window_pause_at == first, c._window_phase)
+        advance(3); c._window_timer(None); await settle(hass)
+        check("P26: ...the second one still open when it ends: paused", c._window_phase == "open" and mode_of(hass) == "off", (c._window_phase, mode_of(hass)))
+        contact(hass, c, "on"); await settle(hass)
+        check("P26: another opening during the pause changes nothing", c._window_phase == "open", c._window_phase)
+
+        # Already off (pause or close delay): a contact opening pauses at once.
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod4", {"window_delay": 5})
+        contact(hass, c, "on"); await settle(hass)
+        advance(5); c._window_timer(None); await settle(hass)
+        contact(hass, c, "off"); await settle(hass)
+        check("P26: (setup) all closed: the close delay runs", c._window_phase == "delay" and mode_of(hass) == "off", (c._window_phase, mode_of(hass)))
+        contact(hass, c, "on"); await settle(hass)
+        check("P26: a contact opening during the close delay pauses at once", c._window_phase == "open" and c._window_pause_at is None and mode_of(hass) == "off", c._window_phase)
+        contact(hass, c, "off"); await settle(hass)
+        advance(5); c._window_timer(None); await settle(hass)
+        check("P26: ...and after it the thermostat is back", mode_of(hass) == "heat" and c._window_phase is None, (mode_of(hass), c._window_phase))
+
+        # The resume service and the skip button act only on the close delay.
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod5")
+        hass.calls.clear(); contact(hass, c, "on"); await settle(hass)
+        try:
+            await c.async_resume_window_pause(); raised = False
+        except HomeAssistantError:
+            raised = True
+        await settle(hass)
+        check("P26: resume_window_pause leaves the wait alone", raised and c._window_phase == "pending" and not hass.calls, (raised, c._window_phase))
+
+        # An unavailable contact counts as the option says.
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod6", {"window_unavailable_behavior": "open"}, {"binary_sensor.w": State("unavailable", {})})
+        contact(hass, c, "unavailable"); await settle(hass)
+        check("P26: an unavailable contact kept as open also waits first", c._window_phase == "pending" and mode_of(hass) == "heat", (c._window_phase, mode_of(hass)))
+        advance(5); c._window_timer(None); await settle(hass)
+        check("P26: ...and pauses when the wait ends", c._window_phase == "open" and mode_of(hass) == "off", (c._window_phase, mode_of(hass)))
+        hass, c, _ = await make("wod6b", {"window_unavailable_behavior": "closed"}, {"binary_sensor.w": State("unavailable", {})})
+        contact(hass, c, "unavailable"); await settle(hass)
+        check("P26: an unavailable contact kept as closed starts nothing", c._window_phase is None, c._window_phase)
+
+        # The end of the wait tells the entity even when no write follows (the thermostat is already Off, or its Off is mocked).
+        def listen(c):
+            seen = []; c._listeners.append(lambda: seen.append(c._window_phase)); return seen
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod6c")
+        hass.set_source("off"); await settle(hass)
+        seen = listen(c)
+        contact(hass, c, "on"); await settle(hass); seen.clear()
+        advance(5.1); c._window_timer(None); await settle(hass)
+        check("P26: the wait ends with the thermostat already Off: listeners are told it is paused", c._window_phase == "open" and "open" in seen, (c._window_phase, seen))
+        hass, c, _ = await make("wod6d")
+        async def mocked(domain, service, data, blocking=False, return_response=False): hass.calls.append((service, dict(data)))
+        hass.services.async_call = mocked
+        seen = listen(c)
+        contact(hass, c, "on"); await settle(hass); seen.clear()
+        advance(5.1); c._window_timer(None); await settle(hass)
+        check("P26: ...and when the thermostat's Off call changes nothing", c._window_phase == "open" and "open" in seen, (c._window_phase, seen))
+
+        # The option at 0 is today's behaviour: pause at once, no wait.
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod7", {"window_open_delay": 0})
+        contact(hass, c, "on"); await settle(hass)
+        check("P26: no wait set: paused at once", c._window_phase == "open" and mode_of(hass) == "off" and c._window_pause_at is None, (c._window_phase, mode_of(hass)))
+        hass, c, _ = await feature_make({"window_entities": ["binary_sensor.w"], "window_delay": 0}, states=dict(closed), entry_id="wod7b")
+        contact(hass, c, "on"); await settle(hass)
+        check("P26: the option left out (older setups): paused at once", c._window_phase == "open" and mode_of(hass) == "off", (c._window_phase, mode_of(hass)))
+
+        # Restart during the wait.
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod8")
+        contact(hass, c, "on"); await settle(hass)
+        due = c._window_pause_at
+        saved = json.loads(json.dumps(c._data_to_save()))
+        advance(2)
+        hass2, c2 = await restart(saved, states={"binary_sensor.w": State("on", {})}, entry_id="wod8a")
+        check("P26: restart in the wait, not due: still waiting for the same time", c2._window_phase == "pending" and c2._window_pause_at == due and mode_of(hass2) == "heat", (c2._window_phase, c2._window_pause_at))
+        check("P26: ...and the timer is set again", any(when == due for _, when in timers[-3:]), [w for _, w in timers[-3:]])
+        advance(3.5); c2._window_timer(None); await settle(hass2)
+        check("P26: ...and it pauses when the wait ends", c2._window_phase == "open" and mode_of(hass2) == "off", (c2._window_phase, mode_of(hass2)))
+        advance(2)   # now past the due time
+        hass3, c3 = await restart(saved, states={"binary_sensor.w": State("on", {})}, entry_id="wod8b")
+        check("P26: restart in the wait, past due, still open: paused now", c3._window_phase == "open" and mode_of(hass3) == "off", (c3._window_phase, mode_of(hass3)))
+        hass4, c4 = await restart(saved, states={"binary_sensor.w": State("off", {})}, entry_id="wod8c")
+        check("P26: restart in the wait, closed meanwhile: cleared, nothing touched",
+              c4._window_phase is None and c4._window_pause_at is None and mode_of(hass4) == "heat" and not off_sent(hass4), (c4._window_phase, hass4.calls))
+        check("P26: ...and the cleared wait is stored", c4._data_to_save()["window_phase"] is None)
+        old = {k: v for k, v in saved.items() if k != "window_pause_at"}
+        hass5, c5 = await restart(old, states={"binary_sensor.w": State("on", {})}, entry_id="wod8d")
+        check("P26: a stored wait with no time (older data) pauses now if still open", c5._window_phase == "open" and mode_of(hass5) == "off", c5._window_phase)
+        old_open = {**{k: v for k, v in saved.items() if k != "window_pause_at"}, "window_phase": "open", "window_restore": {"mode": "heat", "heat": 68, "cool": 74, "fan": None}}
+        hass6, c6 = await restart(old_open, state="off", states={"binary_sensor.w": State("on", {})}, entry_id="wod8e")
+        check("P26: data saved before the option existed loads as before", c6._window_phase == "open" and c6._window_pause_at is None, c6._window_phase)
+
+        # P26R-1: a restart in the wait before the contact loads, with "assume closed": the wait carries on.
+        for label, st in (("not loaded yet", {}), ("unavailable", {"binary_sensor.w": State("unavailable", {})})):
+            CLOCK["now"] = due - timedelta(minutes=3)
+            hass7, c7 = await restart(saved, options={"window_unavailable_behavior": "closed"}, states=st, entry_id="wod8f")
+            check(f"P26R-1: restart in the wait, contact {label}, assume closed: still waiting for the same time",
+                  c7._window_phase == "pending" and c7._window_pause_at == due and mode_of(hass7) == "heat", (c7._window_phase, c7._window_pause_at))
+            contact(hass7, c7, "on"); await settle(hass7)
+            check(f"P26R-1: ...and when it reports open the wait isn't started over", c7._window_phase == "pending" and c7._window_pause_at == due, c7._window_pause_at)
+        CLOCK["now"] = due - timedelta(minutes=3)
+        hass8, c8 = await restart(saved, options={"window_unavailable_behavior": "closed"}, states={}, entry_id="wod8g")
+        CLOCK["now"] = due + timedelta(seconds=1); c8._window_timer(None); await settle(hass8)
+        check("P26R-1: ...and if it never reports, assume closed applies when the wait ends: cleared, nothing touched",
+              c8._window_phase is None and mode_of(hass8) == "heat" and not off_sent(hass8), (c8._window_phase, mode_of(hass8)))
+
+        # Option changes while waiting (a change reloads the entry, so it's a restart with the new options).
+        at(2026, 9, 24, 12, 0)
+        hass, c, _ = await make("wod9")
+        contact(hass, c, "on"); await settle(hass)
+        saved = json.loads(json.dumps(c._data_to_save()))
+        advance(2)
+        on = {"binary_sensor.w": State("on", {})}
+        h, cc = await restart(saved, options={"window_open_delay": 1}, states=on, entry_id="wod9a")
+        check("P26: the wait lowered below the time already waited: paused now", cc._window_phase == "open" and mode_of(h) == "off", (cc._window_phase, mode_of(h)))
+        h, cc = await restart(saved, options={"window_open_delay": 3}, states=on, entry_id="wod9b")
+        check("P26: the wait lowered but not yet up: due when the new wait counts from the opening",
+              cc._window_phase == "pending" and cc._window_pause_at == datetime.fromisoformat(saved['window_delay_started']) + timedelta(minutes=3) and mode_of(h) == "heat", (cc._window_phase, cc._window_pause_at))
+        h, cc = await restart(saved, options={"window_open_delay": 0}, states=on, entry_id="wod9c")
+        check("P26: the wait set to 0 while waiting: paused now", cc._window_phase == "open" and mode_of(h) == "off", (cc._window_phase, mode_of(h)))
+        h, cc = await restart(saved, options={"window_entities": []}, states=on, entry_id="wod9d")
+        check("P26: every contact removed while waiting: cleared, nothing touched", cc._window_phase is None and mode_of(h) == "heat" and not off_sent(h), (cc._window_phase, h.calls))
+    finally:
+        controller_mod.async_track_point_in_time = real_track
+        CLOCK["now"] = saved_now

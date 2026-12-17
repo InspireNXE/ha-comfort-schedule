@@ -83,6 +83,7 @@ from .const import (
     CONF_WRONG_WAY,
     CONF_WINDOWS,
     CONF_WINDOW_DELAY,
+    CONF_WINDOW_OPEN_DELAY,
     CONF_WINDOW_UNAVAILABLE,
     DEFAULT_AWAY_DELAY,
     DEFAULT_CHANGEOVER_MARGIN,
@@ -97,6 +98,7 @@ from .const import (
     DEFAULT_TREND_DROP,
     DEFAULT_WRONG_WAY,
     DEFAULT_WINDOW_DELAY,
+    DEFAULT_WINDOW_OPEN_DELAY,
     DOMAIN,
     DEGREE_DAY_BASE,
     SIMILAR_WEATHER,
@@ -512,6 +514,7 @@ class ComfortScheduleOptionsFlow(OptionsFlow):
                         opt(CONF_WINDOWS): EntitySelector(
                             EntitySelectorConfig(domain="binary_sensor", multiple=True)
                         ),
+                        req(CONF_WINDOW_OPEN_DELAY, DEFAULT_WINDOW_OPEN_DELAY): _number(0, 30, 0.5, "min"),
                         req(CONF_WINDOW_DELAY, DEFAULT_WINDOW_DELAY): _number(0, 30, 0.5, "min"),
                         req(CONF_WINDOW_UNAVAILABLE, WINDOW_LAST_KNOWN): SelectSelector(
                             SelectSelectorConfig(

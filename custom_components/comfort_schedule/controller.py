@@ -91,6 +91,7 @@ from .const import (
     CONF_WRONG_WAY,
     CONF_WINDOWS,
     CONF_WINDOW_DELAY,
+    CONF_WINDOW_OPEN_DELAY,
     CONF_WINDOW_UNAVAILABLE,
     DEFAULT_AWAY_DELAY,
     DEFAULT_CHANGEOVER_MARGIN,
@@ -105,6 +106,7 @@ from .const import (
     DEFAULT_TREND_DROP,
     DEFAULT_WRONG_WAY,
     DEFAULT_WINDOW_DELAY,
+    DEFAULT_WINDOW_OPEN_DELAY,
     DEGREE_DAY_BASE,
     SIMILAR_WEATHER,
     DOMAIN,
@@ -296,9 +298,10 @@ class ComfortController:
         self._window_last: dict[str, bool] = {}
         self._window_open: list[str] = []
         self._window_unavailable: list[str] = []
-        self._window_phase: str | None = None  # "open" or "delay"
-        self._window_delay_started: datetime | None = None
+        self._window_phase: str | None = None  # "pending" (waiting to pause), "open" or "delay"
+        self._window_delay_started: datetime | None = None  # when the close delay began, or the contact opened while pending
         self._window_resume_at: datetime | None = None
+        self._window_pause_at: datetime | None = None
         self._window_restore: dict[str, Any] | None = None
         self._window_resuming = False  # the restore after a pause is going out (not stored)
         self._window_timer_unsub: CALLBACK_TYPE | None = None
@@ -470,6 +473,11 @@ class ComfortController:
         return max(0.0, min(30.0, value if value is not None else DEFAULT_WINDOW_DELAY))
 
     @property
+    def window_open_delay(self) -> float:
+        value = _as_float(self._opt(CONF_WINDOW_OPEN_DELAY, DEFAULT_WINDOW_OPEN_DELAY))
+        return max(0.0, min(30.0, value if value is not None else DEFAULT_WINDOW_OPEN_DELAY))
+
+    @property
     def window_unavailable_behavior(self) -> str:
         value = str(self._opt(CONF_WINDOW_UNAVAILABLE, WINDOW_LAST_KNOWN))
         return value if value in (WINDOW_LAST_KNOWN, WINDOW_CLOSED, WINDOW_OPEN) else WINDOW_LAST_KNOWN
@@ -487,9 +495,11 @@ class ComfortController:
             "unavailable_contacts": list(self._window_unavailable),
             "unavailable_behavior": self.window_unavailable_behavior,
             "delay_minutes": self.window_delay,
+            "open_delay_minutes": self.window_open_delay,
             "phase": self._window_phase,
             "delay_started": self._window_delay_started.isoformat() if self._window_delay_started else None,
             "resume_at": self._window_resume_at.isoformat() if self._window_resume_at else None,
+            "pause_at": self._window_pause_at.isoformat() if self._window_pause_at else None,
         }
 
     def _opt_float(self, key: str) -> float | None:
@@ -808,7 +818,7 @@ class ComfortController:
                 if entity_id in self.window_entities and isinstance(value, bool)
             }
         phase = data.get("window_phase")
-        self._window_phase = phase if phase in ("open", "delay") else None
+        self._window_phase = phase if phase in ("pending", "open", "delay") else None
         self._window_delay_started = (
             dt_util.parse_datetime(data["window_delay_started"])
             if data.get("window_delay_started") else None
@@ -816,6 +826,10 @@ class ComfortController:
         self._window_resume_at = (
             dt_util.parse_datetime(data["window_resume_at"])
             if data.get("window_resume_at") else None
+        )
+        self._window_pause_at = (
+            dt_util.parse_datetime(data["window_pause_at"])
+            if data.get("window_pause_at") else None
         )
         restore = data.get("window_restore")
         self._window_restore = restore if isinstance(restore, dict) else None
@@ -1034,6 +1048,7 @@ class ComfortController:
             "window_phase": self._window_phase,
             "window_delay_started": self._window_delay_started.isoformat() if self._window_delay_started else None,
             "window_resume_at": self._window_resume_at.isoformat() if self._window_resume_at else None,
+            "window_pause_at": self._window_pause_at.isoformat() if self._window_pause_at else None,
             "window_restore": self._window_restore,
             "applied_through": self._applied_through.isoformat() if self._applied_through else None,
             "reapply": list(self._reapply) if self._reapply is not None else None,
@@ -1673,8 +1688,12 @@ class ComfortController:
             },
         }
 
-    def _window_states(self) -> tuple[list[str], list[str], bool]:
-        """Effective open contacts, unavailable contacts, and whether saved state changed."""
+    def _window_states(self, keep_last: bool = False) -> tuple[list[str], list[str], bool]:
+        """Effective open contacts, unavailable contacts, and whether saved state changed.
+
+        keep_last: a contact that hasn't reported yet counts as it last was, whatever the
+        unavailable setting (a restart during the wait before pausing, before the contacts load).
+        """
         opened: list[str] = []
         unavailable: list[str] = []
         changed = False
@@ -1688,7 +1707,9 @@ class ComfortController:
                     changed = True
             else:
                 unavailable.append(entity_id)
-                if behavior == WINDOW_OPEN:
+                if keep_last and entity_id in self._window_last:
+                    value = self._window_last[entity_id]
+                elif behavior == WINDOW_OPEN:
                     value = True
                 elif behavior == WINDOW_CLOSED:
                     value = False
@@ -1716,7 +1737,7 @@ class ComfortController:
 
     @callback
     def _update_windows(self, starting: bool = False) -> None:
-        opened, unavailable, last_changed = self._window_states()
+        opened, unavailable, last_changed = self._window_states(keep_last=starting and self._window_phase == "pending")
         display_changed = opened != self._window_open or unavailable != self._window_unavailable
         self._window_open, self._window_unavailable = opened, unavailable
         if not self.window_entities:
@@ -1724,16 +1745,50 @@ class ComfortController:
                 self.hass.async_create_task(
                     self._async_resume_window(force=True), f"{DOMAIN} remove window pause"
                 )
+            elif self._window_phase == "pending":
+                self._end_window_pending("window contacts removed")
+                self.async_notify_listeners()
             elif last_changed:
                 self._save()
             return
         if opened:
+            now = dt_util.utcnow()
+            if self._window_phase == "pending" or (
+                self.window_open_delay > 0 and not self.window_suppressed and not self._window_resuming
+            ):
+                # Nothing is paused yet: wait before pausing. (An open or delay phase is already off, and a
+                # contact that opens while the restore is going out pauses at once.)
+                delta = timedelta(minutes=self.window_open_delay)
+                if self._window_phase != "pending":
+                    self._window_phase = "pending"
+                    self._window_delay_started = now
+                    self._window_resume_at = None
+                    self._window_pause_at = now + delta
+                    _LOGGER.info(
+                        "%s: window open, waiting %s minutes before pausing HVAC",
+                        self.entry.title,
+                        self.window_open_delay,
+                    )
+                    display_changed = True
+                else:
+                    # A shorter wait than the one it began with (the option was lowered) counts from when it opened.
+                    due = [t for t in (self._window_pause_at, self._window_delay_started and self._window_delay_started + delta) if t]
+                    self._window_pause_at = now if not due or delta <= timedelta(0) else min(due)
+                if self._window_pause_at > now:
+                    self._save()
+                    self._schedule_window_timer()
+                    if display_changed:
+                        self.async_notify_listeners()
+                    return
             if not self.window_suppressed and not self._window_resuming:
                 # (Reopened while the restore is going out: the thermostat's Off isn't what to come back to.)
                 self._window_restore = self._window_snapshot()
+            if self._window_phase == "pending":
+                display_changed = True  # (the wait ended in a pause; no write may follow to say so)
             self._window_phase = "open"
             self._window_delay_started = None
             self._window_resume_at = None
+            self._window_pause_at = None
             self._cancel_window_timer()
             self._save()
             self.hass.async_create_task(
@@ -1741,6 +1796,9 @@ class ComfortController:
             )
             if not starting:
                 _LOGGER.info("%s: window open, pausing HVAC", self.entry.title)
+        elif self._window_phase == "pending":
+            self._end_window_pending("all windows closed")
+            display_changed = True
         elif self._window_phase == "open":
             if self.window_delay <= 0:
                 self.hass.async_create_task(
@@ -1772,6 +1830,16 @@ class ComfortController:
             self.async_notify_listeners()
 
     @callback
+    def _end_window_pending(self, why: str) -> None:
+        """The wait before pausing is over without a pause: nothing was touched."""
+        self._window_phase = None
+        self._window_delay_started = None
+        self._window_pause_at = None
+        self._cancel_window_timer()
+        self._save()
+        _LOGGER.info("%s: %s before the wait ended, not pausing HVAC", self.entry.title, why)
+
+    @callback
     def _cancel_window_timer(self) -> None:
         if self._window_timer_unsub:
             self._window_timer_unsub()
@@ -1784,6 +1852,10 @@ class ComfortController:
             self._window_timer_unsub = async_track_point_in_time(
                 self.hass, self._window_timer, self._window_resume_at
             )
+        elif self._window_phase == "pending" and self._window_pause_at is not None:
+            self._window_timer_unsub = async_track_point_in_time(
+                self.hass, self._window_timer, self._window_pause_at
+            )
 
     @callback
     def _window_timer(self, _now: datetime) -> None:
@@ -1792,7 +1864,10 @@ class ComfortController:
         self._window_open, self._window_unavailable = opened, unavailable
         if last_changed:
             self._save()
-        if opened:
+        if self._window_phase == "pending" and self._window_pause_at is not None:
+            # The timer is the end of the wait (the clock may read a hair before it).
+            self._window_pause_at = min(self._window_pause_at, dt_util.utcnow())
+        if opened or self._window_phase == "pending":  # (a pending wait ends here too, when everything closed)
             self._update_windows()
             return
         self.hass.async_create_task(

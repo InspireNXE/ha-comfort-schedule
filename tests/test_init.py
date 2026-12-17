@@ -297,6 +297,51 @@ async def test_window_delay_restarts_and_expires(
     assert hass.states.get(climate).attributes["status"] == "schedule"
 
 
+async def test_window_open_delay_waits_before_pausing(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    contact = "binary_sensor.den_window"
+    hass.states.async_set(contact, "off")
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            "window_entities": [contact],
+            "window_delay": 0,
+            "window_open_delay": 2,
+        },
+    )
+    await hass.async_block_till_done()
+    climate = _entity(hass, entry, "climate")
+
+    def off_writes() -> list:
+        return [w for w in entry.runtime_data.write_log if w.get("hvac_mode") == "off"]
+
+    hass.states.async_set(contact, "on")
+    await hass.async_block_till_done()
+    state = hass.states.get(climate)
+    assert state.attributes["status"] == "schedule"
+    assert state.attributes["window"]["phase"] == "pending"
+    assert state.attributes["window"]["pause_at"] is not None
+    assert not off_writes()
+
+    hass.states.async_set(contact, "off")
+    await hass.async_block_till_done()
+    assert hass.states.get(climate).attributes["window"]["phase"] is None
+    assert not off_writes()
+
+    hass.states.async_set(contact, "on")
+    await hass.async_block_till_done()
+    pause_at = entry.runtime_data._window_pause_at
+    assert pause_at is not None and not off_writes()
+    async_fire_time_changed(hass, pause_at + timedelta(seconds=1))
+    await hass.async_block_till_done()
+    state = hass.states.get(climate)
+    assert state.attributes["status"] == "window_open"
+    assert state.attributes["window"]["pause_at"] is None
+    assert off_writes()
+
+
 async def test_window_pause_keeps_hold_and_defers_fan_change(
     hass: HomeAssistant, entry: MockConfigEntry
 ) -> None:

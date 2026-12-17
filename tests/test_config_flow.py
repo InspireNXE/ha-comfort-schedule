@@ -201,6 +201,7 @@ async def test_window_options_and_fallback_validation(
     form = _sections(
         windows={
             "window_entities": ["binary_sensor.kitchen_window"],
+            "window_open_delay": 1.5,
             "window_delay": 2.5,
             "window_unavailable_behavior": "open",
         },
@@ -218,6 +219,7 @@ async def test_window_options_and_fallback_validation(
         result = await hass.config_entries.options.async_configure(result["flow_id"], form)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options["window_entities"] == ["binary_sensor.kitchen_window"]
+    assert entry.options["window_open_delay"] == 1.5
     assert entry.options["window_delay"] == 2.5
     assert entry.options["window_unavailable_behavior"] == "open"
 

@@ -498,7 +498,7 @@
     // menu's choices and times are out of date, so it closes.
     _popContext(st) {
       const a = st?.attributes || {};
-      return JSON.stringify([st?.state, a.status, a.schedule_enabled, a.hold?.until, a.vacation?.start, a.vacation?.end, a.window?.phase, a.window?.resume_at]);
+      return JSON.stringify([st?.state, a.status, a.schedule_enabled, a.hold?.until, a.vacation?.start, a.vacation?.end, a.window?.phase === "pending" ? null : a.window?.phase, a.window?.resume_at]);
     }
 
     // Called after every paint: place the popup under its anchor, kept inside the card,
@@ -1522,9 +1522,10 @@
           : unavailable
           ? ["", "mdi:alert-circle-outline", "Unavailable"]
           : ["", "", idle];
+      const pausing = this._pausingNote(a);
       const message = this._msg
         ? `<div class="msg toast" role="status">${esc(this._msg)}</div>`
-        : `<div class="msg" role="status">${waiting ? esc(waiting.hint) : ""}</div>`;
+        : `<div class="msg" role="status">${pausing ? esc(pausing) : waiting ? esc(waiting.hint) : ""}</div>`;
 
       // Range bar: a fixed scale so the numbers stay put; only widen (by whole ticks) when a
       // set point or the room temperature falls outside it.
@@ -1820,11 +1821,28 @@
       this._tick = setInterval(() => {
         if (this.stateObj && !this._pop) this._render(); // don't redraw under an open menu
       }, 60000);
+      // The wait before a window pause counts down in seconds: only that line is redrawn.
+      this._pausingTick = setInterval(() => {
+        const note = this._pausingNote(this.stateObj?.attributes);
+        const line = this.shadowRoot?.querySelector(".msg:not(.toast)");
+        if (line && !this._msg && (note || this._pausingShown)) line.textContent = note; // clear it once the wait ends, even under a form
+        this._pausingShown = !!note;
+      }, 1000);
     }
 
     disconnectedCallback() {
       super.disconnectedCallback();
       clearInterval(this._tick);
+      clearInterval(this._pausingTick);
+    }
+
+    // "Contact open · pausing in 2:40" while a window contact has opened but the pause hasn't begun.
+    // Not when the thermostat is already Off: nothing visible will happen when the wait ends.
+    _pausingNote(a) {
+      const win = a?.window;
+      if (win?.phase !== "pending" || !win.pause_at || this.stateObj?.state === "off") return "";
+      const left = Math.max(0, Math.ceil((new Date(win.pause_at) - Date.now()) / 1000));
+      return `Contact open · pausing in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
     }
 
     // Schedule status: now → next with progress through the current block, or Hold / Paused.
