@@ -1,4 +1,4 @@
-"""Fixtures for the Home Assistant tests (pytest-homeassistant-custom-component)."""
+"""Fixtures for the Home Assistant tests (pytest-homeassistant, which loads itself as a pytest plugin)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ from unittest.mock import patch
 import pytest
 
 from homeassistant.core import HomeAssistant
-
-pytest_plugins = "pytest_homeassistant_custom_component"
 
 SOURCE = "climate.hallway"
 

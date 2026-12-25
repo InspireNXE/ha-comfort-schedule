@@ -37,7 +37,7 @@ jobs:
         with:
           # The newest test harness (and Home Assistant) needs this.
           python-version: "3.14"
-      - run: pip install pytest-homeassistant-custom-component
+      - run: pip install pytest-homeassistant
       - run: pytest
 
   hacs:
