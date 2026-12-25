@@ -35,9 +35,9 @@ mod("homeassistant.const", ATTR_ENTITY_ID="entity_id", ATTR_TEMPERATURE="tempera
     STATE_UNAVAILABLE="unavailable", STATE_UNKNOWN="unknown", UnitOfTemperature=U, EVENT_CORE_CONFIG_UPDATE="core_config_updated",
     Platform=type("P", (), {"BINARY_SENSOR": 1, "BUTTON": 5, "CLIMATE": 2, "SENSOR": 3, "SWITCH": 4}))
 class State:
-    def __init__(self, state, attributes): self.state = state; self.attributes = dict(attributes)
+    def __init__(self, state, attributes): self.state = state; self.attributes = dict(attributes); self.last_reported = CLOCK["now"]
 class Event:
-    def __init__(self, data): self.data = data
+    def __init__(self, data): self.data = data; self.time_fired = CLOCK["now"]
     def __class_getitem__(cls, item): return cls
 mod("homeassistant.core", CALLBACK_TYPE=object, Event=Event, EventStateChangedData=dict, HomeAssistant=object,
     State=State, callback=lambda f: f)
@@ -59,10 +59,10 @@ mod("homeassistant.helpers.event", async_track_point_in_time=lambda *a: (lambda:
     async_track_state_change_event=_track(TRACKS), async_track_time_interval=lambda *a: (lambda: None),
     async_track_time_change=lambda *a, **k: (lambda: None),
     async_track_entity_registry_updated_event=_track(REG_TRACKS))
-SAVES = []; DELAYED = []
+SAVES = []; DELAYED = []; STORED = {}  # what a Store loads, by key
 class Store:
     def __init__(self, *a): self.key = a[2] if len(a) > 2 else None
-    async def async_load(self): return None
+    async def async_load(self): return STORED.get(self.key)
     async def async_save(self, data): SAVES.append((self.key, data))
     def async_delay_save(self, data_func, delay=0): DELAYED.append((self.key, delay))
     async def async_remove(self): pass
@@ -102,6 +102,7 @@ class Hass:
         self.states = types.SimpleNamespace(get=lambda e: self.states_map.get(e))
         self.services = types.SimpleNamespace(async_call=self._call)
         self.reloads = []
+        self.data = {}
         self.entries = {}  # other config entries by unique id
         self.apply_updates = False
         self.updates = []
@@ -118,6 +119,7 @@ class Hass:
         if not self.apply_updates: return  # most scenarios share one entry object across several controllers
         if data is not None: entry.data = dict(data)
         if unique_id is not None: entry.unique_id = unique_id
+        if "options" in kw: entry.options = dict(kw["options"])
     def _listen(self, event_type, callback):
         entry = (event_type, callback); self.listeners.append(entry)
         return lambda: self.listeners.remove(entry)
@@ -424,6 +426,250 @@ async def run():
     await run_packet22()
     await run_packet23()
     await run_window_open_delay()
+    await run_failed_mode_writes()
+    await run_rounding_coolonly()
+    await run_planning_pass1()
+    await run_unit_change()
+    await run_echo_and_picks()
+    await run_packet09()
+
+
+# --- Packet 08: a rounded value is only in place as an echo, owed picks, followers after the main, pauses.
+async def run_echo_and_picks():
+    import logging
+    saved_now = CLOCK["now"]
+    F = "climate.f2"
+    day71 = [{"start": 0, "heat": 71, "cool": 80, "label": "Home"}]
+    def mode_of(h, e=SRC): return str(h.states_map[e].state)
+    def sends(h, e=None): return [d for s, d in h.calls if s == "set_temperature" and d.get("entity_id") == e]
+    def follower(state="heat", temp=60):
+        return State(state, {"hvac_modes": ["off", "heat", "cool"], "temperature": temp, "min_temp": 40, "max_temp": 95})
+    def follower_reports(h, c, **attrs):
+        old = h.states_map[F]; new = State(old.state, {**old.attributes, **attrs}); h.states_map[F] = new
+        c._window_device_changed(Event({"entity_id": F, "old_state": old, "new_state": new}))
+    async def quiet(h, c, times=6):
+        for i in range(times):
+            advance(10); h.set_source(current_temperature=66 + i % 2 * 0.1); c._resync(None)
+            await asyncio.gather(*h.tasks, return_exceptions=True); await settle(h)
+    def cloud(h):  # fail / hold back / lose the answer of the main thermostat's mode and fan calls
+        down = {"mode": False, "fan": False, "lost": False, "late": None, "gate": None, "drop": 0, "writes": [], "fans": []}
+        real = h._call
+        async def call(domain, service, data, blocking=False, return_response=False):
+            if data.get("entity_id") == SRC and service == "set_hvac_mode":
+                down["writes"].append(data["hvac_mode"])
+                if down["gate"] is not None: await down["gate"].wait()
+                if down["mode"]: raise HomeAssistantError("cloud API error")
+                if down["late"] is not None:
+                    down["late"].append(data["hvac_mode"]); raise TimeoutError("no reply yet")
+                if down["lost"]:
+                    await real(domain, service, data, blocking, return_response); raise TimeoutError("no reply")
+            if data.get("entity_id") == SRC and service == "set_fan_mode":
+                down["fans"].append(data["fan_mode"])
+                if down["fan"]: raise HomeAssistantError("cloud API error")
+            if data.get("entity_id") == SRC and service == "set_temperature" and down["drop"]:
+                down["drop"] -= 1; return
+            return await real(domain, service, data, blocking, return_response)
+        h.services.async_call = call
+        return down
+    async def user(h, coro):
+        try:
+            await coro; ok = True
+        except (HomeAssistantError, TimeoutError):
+            ok = False
+        await settle(h); return ok
+    class Cap(logging.Handler):
+        def __init__(self): super().__init__(logging.WARNING); self.lines = []
+        def emit(self, record): self.lines.append(record.getMessage())
+    cap = Cap(); logging.getLogger("cs.controller").addHandler(cap)
+
+    # R2A-1: a wall change one rounding step from the plan is not the echo of our write.
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make(schedule=day71, entry_id="e8a")
+    advance(30); h.set_source(temperature=72); await settle(h)
+    check("R2A-1: (setup) 72 at the wall is a hold", c.hold is not None and c.hold.heat == 72, c.hold)
+    advance(60); await c.async_resume(); await settle(h); await quiet(h, c, 2)
+    check("R2A-1: after Resume the plan's 71 is written back over the wall's 72", temp_of(h) == 71, temp_of(h))
+    # R2A-4: a dropped write whose old value happens to be a rounded form.
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make(schedule=day71, entry_id="e8b")
+    down = cloud(h)
+    await c.async_set_hold(heat=72, changed="heat"); await settle(h)
+    advance(30); down["drop"] = 1
+    await c.async_set_hold(heat=71, changed="heat"); await settle(h); await quiet(h, c, 3)
+    check("R2A-4: a dropped write is sent again although the old value rounds to it", temp_of(h) == 71, temp_of(h))
+    # A thermostat that already showed the rounded form: the usual repeats, then quiet, no warning.
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make(schedule=day71, entry_id="e8c")
+    async def keeps_72(domain, service, data, blocking=False, return_response=False):
+        h.calls.append((service, dict(data)))
+    h.services.async_call = keeps_72
+    h.states_map[SRC] = State("heat", {**h.states_map[SRC].attributes, "temperature": 72}); c._expected = {}; h.calls.clear(); cap.lines.clear()
+    await quiet(h, c, 8)
+    check("R2A-4: ...it showed the rounded value all along: repeats, then left alone without a warning",
+          len([1 for s, d in h.calls if s == "set_temperature"]) == 3 and not cap.lines, (h.calls, cap.lines))
+    # An echo that arrives after the write stays the echo (grace over), until something else is reported.
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make(schedule=day71, entry_id="e8d")
+    real = h._call
+    async def rounds(domain, service, data, blocking=False, return_response=False):
+        if service == "set_temperature" and "entity_id" in data and data["entity_id"] == SRC:
+            h.calls.append((service, dict(data))); h.set_source(temperature=72); return
+        return await real(domain, service, data, blocking, return_response)
+    h.services.async_call = rounds
+    h.states_map[SRC] = State("heat", {**h.states_map[SRC].attributes, "temperature": 60}); c._expected = {}; h.calls.clear()
+    await quiet(h, c)
+    check("R2A-1: a rounded echo of the write is still in place", len([1 for s, d in h.calls if s == "set_temperature"]) == 1 and temp_of(h) == 72, h.calls)
+
+    # The same for a follower.
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make({"follower_entities": [F]}, schedule=day71, states={F: follower()}, entry_id="e8e")
+    advance(5); follower_reports(h, c, temperature=72); await quiet(h, c, 2)
+    check("R2A-1: a follower changed by one step by hand is put back", temp_of(h, F) == 71, temp_of(h, F))
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make({"follower_entities": [F]}, schedule=day71, states={F: follower()}, entry_id="e8f")
+    real = h._call
+    async def f_rounds(domain, service, data, blocking=False, return_response=False):
+        if service == "set_temperature" and data.get("entity_id") == F:
+            h.calls.append((service, dict(data))); follower_reports(h, c, temperature=72); return
+        return await real(domain, service, data, blocking, return_response)
+    h.services.async_call = f_rounds
+    h.states_map[F] = follower(); c._follower_sent.clear(); h.calls.clear()
+    await quiet(h, c)
+    check("R2A-1: a follower's rounded echo is in place", len(sends(h, F)) == 1 and temp_of(h, F) == 72, sends(h, F))
+    advance(5); follower_reports(h, c, temperature=73); follower_reports(h, c, temperature=72); h.calls.clear(); await quiet(h, c, 1)
+    check("R2A-1: ...but not once it has reported something else in between", len(sends(h, F)) >= 1, sends(h, F))
+
+    # R2A-2: a pick that doesn't go through leaves the block's mode owed.
+    day = [{"start": 0, "heat": 60, "cool": 80, "label": "Night", "mode": "off"},
+           {"start": 360, "heat": 68, "cool": 74, "label": "Day", "mode": "heat", "fan": "high"}]
+    async def owed_block(entry_id, fail=("mode",), modes=("off", "heat", "cool"), options=None):
+        at(2026, 9, 24, 5, 0)
+        h, c, _ = await feature_make(options, schedule=day, modes=modes, entry_id=entry_id)
+        h.set_source(fan_modes=["low", "high", "auto"], fan_mode="auto"); await settle(h)
+        await c.async_set_mode("off"); await settle(h)
+        down = cloud(h)
+        for k in fail: down[k] = True
+        at(2026, 9, 24, 6, 0, 1); c._on_timer(None); await settle(h)
+        advance(5)
+        return h, c, down
+    h, c, down = await owed_block("e8g")
+    ok = await user(h, c.async_set_mode("cool"))
+    check("R2A-2: (setup) the block's Heat and the user's Cool both failed", not ok and mode_of(h) == "off" and down["writes"] == ["heat", "cool"], (ok, down["writes"]))
+    down["mode"] = False; await quiet(h, c)
+    check("R2A-2: a failed pick leaves the block's mode owed", mode_of(h) == "heat" and c._reapply is None, (mode_of(h), c._reapply))
+    h, c, down = await owed_block("e8h")
+    down["mode"] = False
+    await user(h, c.async_set_mode("cool")); await quiet(h, c)
+    check("R2A-2: a pick that goes through wins", mode_of(h) == "cool" and down["writes"] == ["heat", "cool"], (mode_of(h), down["writes"]))
+    for fails in (False, True):
+        h, c, down = await owed_block(f"e8i{fails}")
+        down["mode"] = fails; down["gate"] = asyncio.Event()
+        task = asyncio.ensure_future(c.async_set_mode("cool"))
+        for _ in range(3): await asyncio.sleep(0)
+        advance(10); c._resync(None)
+        for _ in range(5): await asyncio.sleep(0)
+        inflight = list(down["writes"])
+        down["gate"].set()
+        try:
+            await task
+        except HomeAssistantError:
+            pass
+        down["gate"] = None; await settle(h); down["mode"] = False; await quiet(h, c)
+        check(f"R2A-2: no owed retry while a pick is in flight (pick fails: {fails})",
+              inflight == ["heat", "cool"] and mode_of(h) == ("heat" if fails else "cool"), (inflight, down["writes"], mode_of(h)))
+    h, c, down = await owed_block("e8j")
+    down["mode"] = False; down["late"] = []
+    await user(h, c.async_set_mode("cool"))
+    advance(1); h.set_source("cool"); await settle(h); down["late"] = None; await quiet(h, c)
+    check("R2A-2: a pick that raised and landed late wins", mode_of(h) == "cool" and c._reapply is None, (mode_of(h), c._reapply, down["writes"]))
+    h, c, down = await owed_block("e8k", fail=("mode", "fan"))
+    down["mode"] = False
+    ok = await user(h, c.async_set_fan("low"))
+    down["fan"] = False; await quiet(h, c)
+    check("R2A-2: a failed fan pick leaves the block's fan owed", h.states_map[SRC].attributes.get("fan_mode") == "high", (h.states_map[SRC].attributes.get("fan_mode"), down["fans"]))
+    at(2026, 9, 24, 5, 0)
+    cool_day = [day[0], {"start": 360, "heat": 68, "cool": 74, "label": "Day", "mode": "cool"}]
+    h, c, _ = await feature_make({"off_fallback_temperature": 45}, schedule=cool_day, modes=("heat", "cool"), entry_id="e8l")
+    await c.async_set_mode("off"); await settle(h)
+    down = cloud(h); down["mode"] = True
+    at(2026, 9, 24, 6, 0, 1); c._on_timer(None); await settle(h)
+    advance(5); h.set_source("cool")  # at the wall: virtual Off puts it back (and can't, with the cloud down)
+    await asyncio.gather(*h.tasks, return_exceptions=True)
+    down["mode"] = False; await quiet(h, c)
+    check("R2A-2: a wall change that virtual Off reverts doesn't clear what is owed", mode_of(h) == "cool" and not c.virtual_off, (mode_of(h), c.virtual_off, c._reapply))
+
+    # R2A-3: followers get a mode only once the main has it.
+    async def off_house(entry_id, options=None):
+        at(2026, 9, 24, 12, 0)
+        h, c, _ = await feature_make({"follower_entities": [F], **(options or {})}, states={F: follower("off"), "binary_sensor.w": State("off", {})}, entry_id=entry_id)
+        await c.async_set_mode("off"); await settle(h)
+        return h, c, cloud(h)
+    h, c, down = await off_house("e8m")
+    down["mode"] = True
+    await user(h, c.async_set_mode("cool")); await quiet(h, c, 3)
+    check("R2A-3: a main mode change that fails leaves the followers where they were", mode_of(h, F) == "off", (mode_of(h, F), temp_of(h, F)))
+    h, c, down = await off_house("e8n")
+    down["lost"] = True
+    await user(h, c.async_set_mode("cool")); await quiet(h, c, 1)
+    check("R2A-3: ...one that landed but raised takes them along", (mode_of(h, F), temp_of(h, F)) == ("cool", 74), (mode_of(h, F), temp_of(h, F)))
+    h, c, down = await off_house("e8o")
+    down["late"] = []
+    await user(h, c.async_set_mode("cool"))
+    check("R2A-3: ...(not before it lands)", mode_of(h, F) == "off", mode_of(h, F))
+    advance(1); h.set_source("cool"); await settle(h)
+    check("R2A-3: ...and so does a late landing", (mode_of(h, F), temp_of(h, F)) == ("cool", 74), (mode_of(h, F), temp_of(h, F)))
+    h, c, down = await off_house("e8p")
+    real = h.services.async_call
+    async def f_times_out(domain, service, data, blocking=False, return_response=False):
+        if data.get("entity_id") == F and service == "set_hvac_mode": raise TimeoutError("follower")
+        return await real(domain, service, data, blocking, return_response)
+    h.services.async_call = f_times_out
+    ok = await user(h, c.async_set_mode("cool"))
+    check("R2A-3: a follower that times out doesn't fail the main's change", ok and mode_of(h) == "cool" and temp_of(h) == 74, (ok, mode_of(h), temp_of(h)))
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make({"follower_entities": [F], "window_entities": ["binary_sensor.w"], "window_delay": 0},
+                                 states={F: follower(), "binary_sensor.w": State("off", {})}, entry_id="e8q")
+    down = cloud(h); down["mode"] = True
+    h.states_map["binary_sensor.w"] = State("on", {}); c._update_windows()
+    await asyncio.gather(*h.tasks, return_exceptions=True)
+    check("R2A-3: a window pause turns the followers off although the main's Off fails", mode_of(h, F) == "off", mode_of(h, F))
+
+    # R2A-5: a block that began while unavailable is part of what a pause comes back to.
+    day = [{"start": 0, "heat": 68, "cool": 74, "label": "A", "mode": "off"}, {"start": 840, "heat": 68, "cool": 74, "label": "B", "mode": "heat"}]
+    at(2026, 9, 24, 13, 50)
+    h, c, _ = await feature_make({"window_entities": ["binary_sensor.w"], "window_delay": 0}, schedule=day, states={"binary_sensor.w": State("off", {})}, entry_id="e8r")
+    await c.async_set_mode("off"); await settle(h)
+    h.set_source("unavailable"); await settle(h)
+    at(2026, 9, 24, 14, 0, 1); c._on_timer(None); await settle(h)
+    at(2026, 9, 24, 14, 20); h.states_map["binary_sensor.w"] = State("on", {}); c._update_windows(); await settle(h)
+    at(2026, 9, 24, 14, 23); h.set_source("off"); await settle(h)
+    at(2026, 9, 24, 14, 26); await c.async_set_mode("off"); await settle(h)
+    at(2026, 9, 24, 14, 40); h.states_map["binary_sensor.w"] = State("off", {}); c._update_windows(); await settle(h)
+    await quiet(h, c, 2)
+    check("R2A-5: the user's Off picked in the pause wins over a block from before it", mode_of(h) == "off", mode_of(h))
+
+    # ...and followers that were off only because the main was come back on with it.
+    at(2026, 9, 24, 13, 50)
+    h, c, _ = await feature_make({"follower_entities": [F], "window_entities": ["binary_sensor.w"], "window_delay": 0}, schedule=day,
+                                 states={F: follower(), "binary_sensor.w": State("off", {})}, entry_id="e8t")
+    await c.async_set_mode("off"); await settle(h)
+    h.set_source("unavailable"); await settle(h)
+    at(2026, 9, 24, 14, 0, 1); c._on_timer(None); await settle(h)
+    at(2026, 9, 24, 14, 20); h.states_map["binary_sensor.w"] = State("on", {}); c._update_windows(); await settle(h)
+    at(2026, 9, 24, 14, 23); h.set_source("off"); await settle(h)
+    at(2026, 9, 24, 14, 40); h.states_map["binary_sensor.w"] = State("off", {}); c._update_windows(); await settle(h)
+    check("R2A-5: a follower off with the main follows the block's Heat after the pause", (mode_of(h), mode_of(h, F)) == ("heat", "heat"), (mode_of(h), mode_of(h, F)))
+
+    # R2A-6: the mode last seen follows a card pick that needs nothing from the device.
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make({"window_entities": ["binary_sensor.w"], "window_delay": 0}, states={"binary_sensor.w": State("off", {})}, entry_id="e8s")
+    advance(10); await c.async_set_mode("heat_cool"); await settle(h)
+    advance(2); h.set_source("unavailable"); await settle(h)
+    advance(5); h.states_map["binary_sensor.w"] = State("on", {}); c._update_windows(); await settle(h)
+    check("R2A-6: a pause starting while unreachable remembers the Heat/Cool just picked", c._window_restore["mode"] == "heat_cool", c._window_restore)
+
+    logging.getLogger("cs.controller").removeHandler(cap)
+    CLOCK["now"] = saved_now
 
 
 # --- Packet 23: a reconfigured entry (new source thermostat) starts without the old thermostat's stored state.
@@ -1890,7 +2136,8 @@ async def run_features():
                                     states={SRC: State("heat", {**wide, "current_temperature": 19, "temperature": 20.0, "hvac_action": "idle"}),
                                             "climate.f2": State("heat", {**wide, "temperature": 20.0})}, entry_id="p2a1")
     check("a follower 0.5 off with no step attribute is still written", temp_of(hass, "climate.f2") == 20.5, temp_of(hass, "climate.f2"))
-    s = hass.states_map["climate.f2"]; hass.states_map["climate.f2"] = State(s.state, {**s.attributes, "temperature": 21})
+    s = hass.states_map["climate.f2"]; new = State(s.state, {**s.attributes, "temperature": 21}); hass.states_map["climate.f2"] = new
+    c._window_device_changed(Event({"entity_id": "climate.f2", "old_state": s, "new_state": new}))  # its answer
     hass.calls.clear(); advance(10); c._resync(None); await settle(hass)
     check("...and once it reports the rounded value it isn't written again", not [x for x in hass.calls if x[1].get("entity_id") == "climate.f2"], hass.calls)
 
@@ -3395,3 +3642,864 @@ async def run_window_open_delay():
     finally:
         controller_mod.async_track_point_in_time = real_track
         CLOCK["now"] = saved_now
+
+
+# --- r2 packet 02: a mode or fan write that fails.
+async def run_failed_mode_writes():
+    import json, logging
+    saved_now = CLOCK["now"]
+    warnings = []
+    class Cap(logging.Handler):
+        def emit(self, record): warnings.append(record.getMessage())
+    cap = Cap(level=logging.WARNING)
+    logging.getLogger("cs.controller").addHandler(cap)
+    async def settle(h):  # (a task that raises must not end the run: the check after it says what's wrong)
+        for _ in range(5):
+            if pending := [t for t in h.tasks if not t.done()]:
+                await asyncio.gather(*pending, return_exceptions=True)
+    def mode_of(h): return h.states_map[SRC].state
+    def fan_of(h): return h.states_map[SRC].attributes.get("fan_mode")
+    wo = {"window_entities": ["binary_sensor.w"], "window_delay": 0}
+    def win(h, c, state):
+        h.states_map["binary_sensor.w"] = State(state, {}); c._update_windows()
+    def flaky(h, error=HomeAssistantError):
+        """Make mode / fan writes to the main thermostat fail while down["mode"] / down["fan"]."""
+        down = {"mode": False, "fan": False, "tries": 0, "fan_tries": 0}
+        real = h._call
+        async def call(domain, service, data, blocking=False, return_response=False):
+            if data.get("entity_id") == SRC and service == "set_hvac_mode":
+                down["tries"] += 1
+                if down["mode"]: raise error("cloud API error")
+            if data.get("entity_id") == SRC and service == "set_fan_mode":
+                down["fan_tries"] += 1
+                if down["fan"]: raise error("cloud API error")
+            return await real(domain, service, data, blocking, return_response)
+        h.services.async_call = call
+        return down
+    async def tick(h, c, minutes=10):
+        advance(minutes); c._resync(None); await settle(h)
+    async def paused(entry_id, error=HomeAssistantError, modes=("off", "heat", "cool"), options=None):
+        at(2026, 9, 24, 12, 0)
+        h, c, _ = await feature_make({**wo, **(options or {})}, modes=modes, states={"binary_sensor.w": State("off", {})}, entry_id=entry_id)
+        down = flaky(h, error)
+        win(h, c, "on"); await settle(h)
+        down["mode"] = True
+        warnings.clear()
+        win(h, c, "off"); await settle(h)
+        return h, c, down
+
+    # R1A-1: the restore after a window pause fails.
+    for error in (HomeAssistantError, TimeoutError):
+        n = error.__name__
+        h, c, down = await paused("r2a" + n, error)
+        check(f"R1A-1 ({n}): the failed restore stays owed", mode_of(h) == "off" and (c._window_restore or {}).get("mode") == "heat", (mode_of(h), c._window_restore))
+        tries = down["tries"]
+        await tick(h, c); await tick(h, c)
+        check(f"R1A-1 ({n}): ...retried at the resyncs, with one warning", down["tries"] == tries + 2 and len([w for w in warnings if "restore" in w]) == 1, (down["tries"] - tries, warnings))
+        down["mode"] = False
+        await tick(h, c)
+        check(f"R1A-1 ({n}): ...and goes through once the API is back", mode_of(h) == "heat" and c._window_phase is None and c._window_restore is None, (mode_of(h), c._window_phase))
+
+    h, c, down = await paused("r2b")
+    tries = down["tries"]
+    h.set_source(current_temperature=71); await settle(h); h.set_source(current_temperature=72); await settle(h)
+    check("R1A-1: reports right after a failed try don't retry it (no loop on an echo)", down["tries"] == tries, down["tries"] - tries)
+    down["mode"] = False
+    advance(3); h.set_source(current_temperature=71); await settle(h)
+    check("R1A-1: ...the next report later does", mode_of(h) == "heat" and c._window_phase is None, (mode_of(h), c._window_phase))
+
+    h, c, down = await paused("r2c")
+    win(h, c, "on"); await settle(h)
+    check("R1A-1: a window reopening keeps the same restore", c._window_phase == "open" and c._window_restore["mode"] == "heat", (c._window_phase, c._window_restore))
+    tries = down["tries"]
+    await tick(h, c)
+    check("R1A-1: ...and nothing is retried while it's open", down["tries"] == tries, down["tries"] - tries)
+    down["mode"] = False; win(h, c, "off"); await settle(h)
+    check("R1A-1: ...closing it restores Heat", mode_of(h) == "heat" and c._window_phase is None, mode_of(h))
+
+    h, c, down = await paused("r2d")
+    await c.async_set_mode("off"); await settle(h)
+    down["mode"] = False
+    await tick(h, c)
+    check("R1A-1: Off picked meanwhile wins over the retry", mode_of(h) == "off" and c._window_phase is None, (mode_of(h), c._window_phase))
+
+    h, c, down = await paused("r2e")
+    down["mode"] = False
+    await c.async_set_mode("cool"); await settle(h); await tick(h, c)
+    check("R1A-1: another mode picked on the card wins over the retry", mode_of(h) == "cool" and c._window_phase is None, (mode_of(h), c._window_phase))
+
+    h, c, down = await paused("r2f")
+    try:
+        await c.async_set_mode("cool"); raised = False
+    except HomeAssistantError as err:
+        raised = "cloud" in str(err)
+    await settle(h)
+    check("R1A-1: a pick that fails raises its error, and the restore is still owed", raised and c._window_restore and c._window_restore["mode"] == "heat", (raised, c._window_restore))
+
+    h, c, down = await paused("r2g")
+    down["mode"] = False
+    advance(3); h.set_source("cool"); await settle(h); await tick(h, c)
+    check("R1A-1: a mode picked at the wall wins over the retry", mode_of(h) == "cool" and c._window_phase is None, (mode_of(h), c._window_phase))
+
+    h, c, down = await paused("r2h")
+    saved = json.loads(json.dumps(c._data_to_save()))
+    h2 = Hass(["off", "heat", "cool"]); h2.states_map[SRC] = State("off", h.states_map[SRC].attributes); h2.states_map["binary_sensor.w"] = State("off", {})
+    e2 = types.SimpleNamespace(entry_id="r2h2", title="Feat", options={"deadband": 3, **wo}, data={"climate_entity": SRC})
+    c2 = controller_mod.ComfortController(h2, e2); h2.controller = c2
+    async def stored(): return saved
+    c2._store.async_load = stored
+    await c2.async_load(); c2.async_start(); await settle(h2)
+    check("R1A-1: an owed restore survives a restart", mode_of(h2) == "heat" and c2._window_phase is None, (mode_of(h2), c2._window_phase))
+
+    h, c, down = await paused("r2i", modes=("off", "heat", "cool"))
+    h.set_source(hvac_modes=["off", "cool"]); c.last_active_mode = None
+    down["mode"] = False; tries = down["tries"]
+    await tick(h, c); await tick(h, c)
+    check("R1A-1: a mode the thermostat no longer offers isn't retried forever", c._window_phase is None and down["tries"] == tries, (c._window_phase, down["tries"] - tries))
+
+    # R1A-2: a block's mode or fan write fails.
+    day = [{"start": 0, "heat": 68, "cool": 74, "label": "A"}, {"start": 780, "heat": 68, "cool": 74, "label": "B", "mode": "cool", "fan": "high"},
+           {"start": 1200, "heat": 66, "cool": 76, "label": "C", "mode": "heat"}]
+    async def block(entry_id, fail=("mode",), error=HomeAssistantError, options=None, states=None):
+        at(2026, 9, 24, 12, 0)
+        h, c, _ = await feature_make(options, schedule=day, states=states, entry_id=entry_id)
+        h.set_source(fan_modes=["low", "high"], fan_mode="low"); await settle(h)
+        down = flaky(h, error)
+        for part in fail: down[part] = True
+        warnings.clear()
+        at(2026, 9, 24, 13, 0, 1); c._on_timer(None); await settle(h)
+        return h, c, down
+
+    for error in (HomeAssistantError, TimeoutError):
+        n = error.__name__
+        h, c, down = await block("r2j" + n, error=error)
+        check(f"R1A-2 ({n}): a failed block mode stays owed, the fan that went through doesn't", c._reapply == ("cool", None) and fan_of(h) == "high", (c._reapply, fan_of(h)))
+        await tick(h, c); await tick(h, c)
+        check(f"R1A-2 ({n}): ...retried at the resyncs, with one warning", down["tries"] == 3 and down["fan_tries"] == 1 and len([w for w in warnings if "Schedule" in w]) == 1, (down["tries"], down["fan_tries"], warnings))
+        down["mode"] = False; await tick(h, c)
+        check(f"R1A-2 ({n}): ...and goes through", mode_of(h) == "cool" and c._reapply is None, (mode_of(h), c._reapply))
+
+    h, c, down = await block("r2k", fail=("fan",))
+    check("R1A-2: a failed block fan stays owed", c._reapply == (None, "high") and mode_of(h) == "cool", (c._reapply, mode_of(h)))
+    down["fan"] = False; advance(3); h.set_source(current_temperature=71); await settle(h)
+    check("R1A-2: ...retried on the next report", fan_of(h) == "high" and c._reapply is None, (fan_of(h), c._reapply))
+
+    h, c, down = await block("r2l", fail=("mode", "fan"))
+    saved = json.loads(json.dumps(c._data_to_save()))
+    check("R1A-2: what failed is stored for a restart", saved["reapply"] == ["cool", "high"], saved["reapply"])
+    at(2026, 9, 24, 13, 0, 1)
+    h, c, _ = await feature_make(schedule=day, entry_id="r2l1")
+    at(2026, 9, 24, 12, 0); c._applied_through = CLOCK["now"]
+    gate = asyncio.Event(); seen = []
+    real = h._call
+    async def slow(domain, service, data, blocking=False, return_response=False):
+        if service == "set_hvac_mode":
+            seen.append(c._data_to_save()["reapply"])
+        return await real(domain, service, data, blocking, return_response)
+    h.services.async_call = slow
+    at(2026, 9, 24, 13, 0, 1); c._on_timer(None); await settle(h)
+    check("R1A-2: the block is owed while its write is going out", seen and seen[0] and seen[0][0] == "cool", seen)
+
+    for label, pick in (("card mode", lambda h, c: c.async_set_mode("heat")),):
+        h, c, down = await block("r2m")
+        down["mode"] = False
+        await pick(h, c); await settle(h); tries = down["tries"]; await tick(h, c)
+        check(f"R1A-2: a {label} picked afterwards wins", mode_of(h) == "heat" and c._reapply is None and down["tries"] == tries, (mode_of(h), c._reapply))
+    h, c, down = await block("r2n")
+    down["mode"] = False
+    advance(3); h.set_source("off"); await settle(h); await tick(h, c)
+    check("R1A-2: a wall mode picked afterwards wins", mode_of(h) == "off" and c._reapply is None, (mode_of(h), c._reapply))
+    for label, how in (("card", "card"), ("wall", "wall")):
+        h, c, down = await block("r2o" + how, fail=("fan",))
+        down["fan"] = False
+        if how == "card":
+            await c.async_set_fan("low")
+        else:
+            h.set_source(fan_mode="auto")
+        await settle(h); await tick(h, c)
+        check(f"R1A-2: a {label} fan picked afterwards wins", fan_of(h) != "high" and c._reapply is None, (fan_of(h), c._reapply))
+
+    h, c, down = await block("r2p")
+    await c.async_set_hold(heat=70, changed="heat"); await settle(h)
+    down["mode"] = False; tries = down["tries"]; await tick(h, c)
+    check("R1A-2: a hold defers the retry", down["tries"] == tries and c._reapply == ("cool", None), (down["tries"] - tries, c._reapply))
+    await c.async_resume(); await settle(h)
+    check("R1A-2: ...and Resume applies it", mode_of(h) == "cool" and c._reapply is None, (mode_of(h), c._reapply))
+
+    h, c, down = await block("r2q", options=wo, states={"binary_sensor.w": State("off", {})})
+    win(h, c, "on"); await settle(h); down["mode"] = False; await tick(h, c)
+    check("R1A-2: a window pause defers the retry", mode_of(h) == "off", mode_of(h))
+    win(h, c, "off"); await settle(h)
+    check("R1A-2: ...and it applies after the pause", mode_of(h) == "cool" and c._reapply is None, (mode_of(h), c._reapply))
+
+    h, c, down = await block("r2r")
+    at(2026, 9, 24, 20, 0, 1); down["mode"] = False; c._on_timer(None); await settle(h); await tick(h, c)
+    check("R1A-2: a later block that names a mode replaces the owed one", mode_of(h) == "heat" and c._reapply is None, (mode_of(h), c._reapply))
+
+    h, c, down = await block("r2s")
+    h.set_source(hvac_modes=["off", "heat"]); await settle(h); tries = down["tries"]; await tick(h, c); await tick(h, c)
+    check("R1A-2: a mode the thermostat no longer offers isn't retried forever", c._reapply is None and down["tries"] <= tries + 1, (c._reapply, down["tries"] - tries))
+
+    h, c, down = await block("r2t", fail=())
+    down["mode"] = down["fan"] = True
+    try:
+        await c.async_set_mode("heat"); raised = False
+    except HomeAssistantError:
+        raised = True
+    tries = down["tries"]; await tick(h, c)
+    check("R1A-2: a user's mode that fails raises and is not retried", raised and down["tries"] == tries and c._reapply is None, (raised, down["tries"] - tries))
+
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make(schedule=day, entry_id="r2v")
+    gate = asyncio.Event(); real = h._call
+    async def held_up(domain, service, data, blocking=False, return_response=False):
+        if service == "set_hvac_mode": await gate.wait()
+        return await real(domain, service, data, blocking, return_response)
+    h.services.async_call = held_up
+    at(2026, 9, 24, 13, 0, 1); c._on_timer(None)
+    for _ in range(3): await asyncio.sleep(0)
+    await c.async_set_hold(heat=70, changed="heat")
+    edited = [day[0], {**day[1], "mode": "heat"}, day[2]]
+    await c.async_set_schedule([edited for _ in range(7)])
+    gate.set(); await settle(h)
+    check("R1A-2: an edit made while the write is going out stays owed", (c._reapply or (None,))[0] == "heat", c._reapply)
+
+    # R1B-2b: a failed mode change leaves Heat/Cool switching and virtual Off as they were.
+    def fields(c): return (c.emulating, c.virtual_off, c.last_active_mode)
+    for label, options, pre, pick in (
+        ("Off during Heat/Cool switching", None, ["heat_cool"], "off"),
+        ("virtual Off during Heat/Cool switching", {"off_fallback_temperature": 45}, ["heat_cool"], "off"),
+        ("Heat/Cool from Cool", None, ["cool"], "heat_cool"),
+        ("Cool from virtual Off", {"off_fallback_temperature": 45}, ["cool", "off"], "cool"),
+    ):
+        at(2026, 9, 24, 12, 0)
+        virtual = bool(options)
+        h, c, _ = await feature_make(options, modes=("heat", "cool") if virtual else ("off", "heat", "cool"), entry_id="r2u" + label)
+        if virtual:
+            h.states_map[SRC] = State("heat", h.states_map[SRC].attributes)
+        for m in pre:
+            await c.async_set_mode(m); await settle(h)
+        if pick == "heat_cool":
+            h.set_source(current_temperature=60); await settle(h)  # (starts on the Heat side: a write goes out)
+        before = fields(c)
+        down = flaky(h); down["mode"] = True
+        if virtual and pick == "off":
+            h.states_map[SRC] = State("cool", h.states_map[SRC].attributes)
+        try:
+            await c.async_set_mode(pick); raised = False
+        except HomeAssistantError:
+            raised = True
+        await settle(h)
+        check(f"R1B-2b: {label} fails: nothing changes", raised and fields(c) == before, (raised, before, fields(c), mode_of(h)))
+
+    # A call that raises although the thermostat applies it (a cloud timeout): (a) reported before the
+    # raise, (b) reported after it.
+    def lost_reply(h, order):
+        box = {"on": True, "held": None, "writes": []}
+        real = h._call
+        async def call(domain, service, data, blocking=False, return_response=False):
+            if data.get("entity_id") == SRC and service == "set_hvac_mode":
+                box["writes"].append(data["hvac_mode"])
+                if box["on"]:
+                    box["on"] = False
+                    if order == "a": await real(domain, service, data, blocking, return_response)
+                    else: box["held"] = data["hvac_mode"]
+                    raise TimeoutError("no reply")
+            return await real(domain, service, data, blocking, return_response)
+        h.services.async_call = call
+        return box
+    async def echo(h, box):
+        if box["held"] is not None:
+            advance(0.5); h.set_source(box["held"]); box["held"] = None; await settle(h)
+    async def hour(h, c, temp=None):
+        for i in range(12):
+            advance(5)
+            if temp is not None: h.set_source(current_temperature=temp + i % 2 * 0.2)
+            c._changeover_tick(None); c._resync(None); await settle(h)
+    async def user(h, coro):
+        try:
+            await coro
+        except (HomeAssistantError, TimeoutError):
+            pass
+        await settle(h)
+    for order in ("a", "b"):
+        # A user's Off during emulated Heat/Cool.
+        for label, opts, modes in (("Off", None, ("off", "heat", "cool")), ("virtual Off", {"off_fallback_temperature": 45}, ("heat", "cool"))):
+            at(2026, 9, 24, 12, 0)
+            h, c, _ = await feature_make(opts, modes=modes, entry_id="r2w" + order + label)
+            h.states_map[SRC] = State("cool", h.states_map[SRC].attributes)
+            h.set_source(current_temperature=80); await settle(h)
+            await c.async_set_mode("heat_cool"); await settle(h)
+            box = lost_reply(h, order)
+            if label == "virtual Off":
+                await user(h, c.async_set_mode("off"))
+            else:
+                await user(h, c.async_set_mode("off"))
+            await echo(h, box); await hour(h, c, temp=80)
+            if label == "Off":
+                ok = not c.emulating and mode_of(h) == "off" and c.proxy_mode() == "off"
+            else:
+                ok = not c.emulating and c.virtual_off and mode_of(h) == "heat" and temp_of(h) == 45
+            check(f"R1B-2b ({order}): a user's {label} that landed but raised stays {label}", ok, (c.emulating, c.virtual_off, mode_of(h), temp_of(h), box["writes"]))
+        # Heat/Cool picked from Cool: the Heat write lands but raises.
+        at(2026, 9, 24, 12, 0)
+        h, c, _ = await feature_make(entry_id="r2x" + order)
+        await c.async_set_mode("cool"); h.set_source(current_temperature=60); await settle(h)
+        box = lost_reply(h, order); await user(h, c.async_set_mode("heat_cool")); await echo(h, box); await hour(h, c)
+        check(f"R1B-2b ({order}): Heat/Cool that landed but raised is on", c.emulating and c.proxy_mode() == "heat_cool", (c.emulating, mode_of(h)))
+        # Heat to Cool switching inside emulation.
+        at(2026, 9, 24, 12, 0)
+        h, c, _ = await feature_make(entry_id="r2y" + order)
+        h.set_source(current_temperature=60); await settle(h); await c.async_set_mode("heat_cool"); await settle(h)
+        advance(60); box = lost_reply(h, order); h.set_source(current_temperature=80)
+        await asyncio.gather(*h.tasks, return_exceptions=True)
+        await echo(h, box); await hour(h, c, temp=80)
+        check(f"R1B-2b ({order}): a Heat/Cool switch that landed but raised keeps switching on", c.emulating and mode_of(h) == "cool", (c.emulating, mode_of(h), box["writes"]))
+        # The restore after a window pause.
+        for label, opts, modes, pre in (("Heat", None, ("off", "heat", "cool"), "heat"), ("Heat/Cool", None, ("off", "heat", "cool"), "heat_cool")):
+            at(2026, 9, 24, 12, 0)
+            h, c, _ = await feature_make({**wo, **(opts or {})}, modes=modes, states={"binary_sensor.w": State("off", {})}, entry_id="r2z" + order + label)
+            h.set_source(current_temperature=60, fan_modes=["low", "high"], fan_mode="high"); await settle(h)
+            await c.async_set_mode(pre); await settle(h)
+            win(h, c, "on"); await settle(h); h.set_source(fan_mode="low"); await settle(h)
+            box = lost_reply(h, order); win(h, c, "off"); await settle(h); await echo(h, box); await settle(h)
+            done = (c._window_phase, c._window_restore, fan_of(h), temp_of(h), c.proxy_mode())
+            await hour(h, c)
+            check(f"R1A-1 ({order}): a {label} restore that landed but raised finishes",
+                  done[:4] == (None, None, "high", 68) and done[4] == pre and c.hold is None and len(box["writes"]) == 1, (done, c.hold, box["writes"]))
+        # A block's mode.
+        at(2026, 9, 24, 12, 0)
+        h, c, _ = await feature_make(schedule=day, entry_id="r2bb" + order)
+        box = lost_reply(h, order)
+        at(2026, 9, 24, 13, 0, 1); c._on_timer(None); await settle(h); await echo(h, box); await settle(h)
+        owed = c._reapply
+        await hour(h, c)
+        check(f"R1A-2 ({order}): a block mode that landed but raised isn't owed", owed is None and mode_of(h) == "cool" and box["writes"] == ["cool"], (owed, mode_of(h), box["writes"]))
+
+    logging.getLogger("cs.controller").removeHandler(cap)
+    CLOCK["now"] = saved_now
+
+
+# --- Packet 03: rounded echoes, cooling-only devices, returning followers.
+async def run_rounding_coolonly():
+    saved_now = CLOCK["now"]
+    day = [{"start": 0, "heat": 71, "cool": 80, "label": "Home"}]
+    def mode_of(h): return h.states_map[SRC].state
+    def sends(h): return [d for s, d in h.calls if s == "set_temperature" and "entity_id" not in d]
+    def whole_c(h, ignore=False):  # a °F house, the thermostat keeping whole °C (71 is stored as 22 °C, shown as 72)
+        real = h._call
+        async def call(domain, service, data, blocking=False, return_response=False):
+            if data.get("entity_id") == SRC and service == "set_temperature":
+                if ignore: h.calls.append((service, {"temperature": data["temperature"]})); return
+                h.calls.append((service, {"temperature": data["temperature"]}))
+                h.set_source(temperature=round(round((data["temperature"] - 32) / 1.8) * 1.8 + 32)); return
+            return await real(domain, service, data, blocking, return_response)
+        h.services.async_call = call
+
+    # R1A-3: the whole °C round trip of our write is not a wall change.
+    at(2026, 9, 24, 12, 0)
+    hass, c, _ = await feature_make(schedule=day, entry_id="r3a")
+    advance(0.5); hass.set_source(temperature=72); await settle(hass)
+    check("R1A-3: 71 stored in whole C and shown as 72 starts no hold", c.hold is None, c.hold)
+    advance(0.5); hass.set_source(temperature=73); await settle(hass)
+    check("R1A-3: a value that is not the round trip is still a wall change", c.hold is not None and c.hold.heat == 73, c.hold)
+
+    # R1A-6: an echo that rounds is in place on the main thermostat.
+    at(2026, 9, 24, 12, 0)
+    hass, c, _ = await feature_make(schedule=day, entry_id="r3b")
+    whole_c(hass); hass.states_map[SRC] = State("heat", {**hass.states_map[SRC].attributes, "temperature": 72}); c._expected = {}; hass.calls.clear()
+    advance(5); c._resync(None); await settle(hass)
+    check("R1A-6: a value near the plan that we never sent is written", len(sends(hass)) == 1, sends(hass))
+    hass.states_map[SRC] = State("heat", {**hass.states_map[SRC].attributes, "temperature": 60}); c._expected = {}; hass.calls.clear()
+    advance(5); c._resync(None); await settle(hass)  # this one is answered: 60 -> 72
+    for _ in range(5):
+        advance(5); c._resync(None); await settle(hass)
+    check("R1A-6: a rounded echo on the main thermostat is not sent again", len(sends(hass)) == 1 and c._repeats == 0, (sends(hass), c._repeats))
+    at(2026, 9, 24, 12, 0)
+    hass, c, _ = await feature_make(schedule=day, entry_id="r3c")
+    whole_c(hass, ignore=True); hass.states_map[SRC] = State("heat", {**hass.states_map[SRC].attributes, "temperature": 60}); c._expected = {}; hass.calls.clear()
+    for _ in range(6):
+        advance(5); c._resync(None); await settle(hass)
+    check("R1A-6: a thermostat that ignores the write still gets its retries, then is left alone", len(sends(hass)) == 3, (sends(hass), c._repeats))
+
+    # R1A-4: a thermostat with neither Off nor Heat.
+    cool_opts = {"off_fallback_temperature": 45, "window_entities": ["binary_sensor.w"], "window_delay": 0, "follower_entities": ["climate.f2"]}
+    at(2026, 9, 24, 12, 0)
+    f2 = State("cool", {"hvac_modes": ["off", "cool"], "temperature": 80, "min_temp": 40, "max_temp": 95})
+    hass = Hass(["cool"]); hass.states_map[SRC] = State("cool", {**hass.states_map[SRC].attributes, "temperature": 74})
+    hass.states_map.update({"climate.f2": f2, "binary_sensor.w": State("off", {})})
+    entry = types.SimpleNamespace(entry_id="r3d", title="Cool", options={"deadband": 3, **cool_opts},
+                                  data={"climate_entity": SRC, "initial_schedule": [[{"start": 0, "heat": 68, "cool": 74, "label": "Home"}] for _ in range(7)]})
+    c = controller_mod.ComfortController(hass, entry); hass.controller = c
+    async def stored(): return {"virtual_off": True}
+    c._store.async_load = stored
+    await c.async_load(); c.async_start()
+    await asyncio.gather(*hass.tasks, return_exceptions=True)
+    check("R1A-4: a stored virtual Off on a cooling-only thermostat clears itself", not c.virtual_off and c.proxy_mode() == "cool", (c.virtual_off, c.proxy_mode()))
+    check("R1A-4: Off isn't offered without Off or Heat", not c.off_available)
+    try:
+        await c.async_set_mode("off"); raised = False
+    except HomeAssistantError:
+        raised = True
+    await settle(hass)
+    check("R1A-4: Off is refused and nothing is left virtually Off", raised and not c.virtual_off and c.proxy_mode() == "cool", (raised, c.virtual_off))
+    hass.calls.clear()
+    hass.states_map["binary_sensor.w"] = State("on", {}); c._update_windows(); await settle(hass)
+    check("R1A-4: a window pause doesn't send the Off fallback to a thermostat without Heat", sends(hass) == [] and hass.states_map[SRC].attributes["temperature"] != 45, hass.calls)
+    check("R1A-4: ...the follower is still turned off", hass.states_map["climate.f2"].state == "off", hass.states_map["climate.f2"].state)
+
+    # R1A-5: a follower that missed a mode or Off gets the main thermostat's current one when it is back.
+    full = lambda state="heat": State(state, {"hvac_modes": ["off", "heat", "cool"], "temperature": 68, "min_temp": 40, "max_temp": 90})
+    gone = lambda: State("unavailable", {})
+    def back(h, c, state):
+        h.states_map["climate.f2"] = state; c._window_device_changed(None)
+    def f2_of(h): return h.states_map["climate.f2"].state
+    fo = {"follower_entities": ["climate.f2"]}
+    async def owed(entry_id, options=None, states=None):
+        at(2026, 9, 24, 12, 0)
+        h, c, _ = await feature_make({**fo, **(options or {})}, states={"climate.f2": full(), **(states or {})}, entry_id=entry_id)
+        h.states_map["climate.f2"] = gone()
+        return h, c
+    h, c = await owed("r3e")
+    await c.async_set_mode("off"); await settle(h)
+    back(h, c, full()); await settle(h)
+    check("R1A-5: a follower that was unavailable for Off is turned off when it is back", f2_of(h) == "off", f2_of(h))
+    back(h, c, full("cool")); await settle(h)
+    check("R1A-5: ...once: a mode picked by hand after that stays", f2_of(h) == "cool", f2_of(h))
+    h, c = await owed("r3f")
+    await c.async_set_mode("cool"); await settle(h); await c.async_set_mode("off"); await settle(h)
+    back(h, c, full("cool")); await settle(h)
+    check("R1A-5: the follower gets the main thermostat's current mode, not the one it missed first", f2_of(h) == "off", f2_of(h))
+    h, c = await owed("r3g")
+    back(h, c, full("cool")); await settle(h)
+    check("R1A-5: a follower that missed nothing is left alone", f2_of(h) == "cool", f2_of(h))
+    h, c = await owed("r3h", {"window_entities": ["binary_sensor.w"], "window_delay": 0}, {"binary_sensor.w": State("off", {})})
+    await c.async_set_mode("cool"); await settle(h)
+    h.states_map["binary_sensor.w"] = State("on", {}); c._update_windows(); await settle(h)
+    back(h, c, full()); await settle(h)
+    check("R1A-5: nothing is delivered during a window pause", f2_of(h) == "off", f2_of(h))
+    h.states_map["binary_sensor.w"] = State("off", {}); c._update_windows(); await settle(h)
+    check("R1A-5: ...after it the follower is in the main thermostat's mode", f2_of(h) == "cool", f2_of(h))
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make({**fo, "window_entities": ["binary_sensor.w"], "window_delay": 0},
+                                 states={"climate.f2": full("off"), "binary_sensor.w": State("off", {})}, entry_id="r3l")
+    h.states_map["binary_sensor.w"] = State("on", {}); c._update_windows(); await settle(h)
+    h.states_map["climate.f2"] = gone(); await c._async_apply_window_off(); await settle(h)
+    h.states_map["binary_sensor.w"] = State("off", {}); c._update_windows(); await settle(h)
+    back(h, c, full("off")); await settle(h)
+    check("R1A-5: a follower that was off before a window pause stays off", f2_of(h) == "off", f2_of(h))
+    h, c = await owed("r3i")
+    await c.async_set_mode("cool"); await settle(h)
+    h.set_source("unavailable"); await settle(h)
+    back(h, c, full()); await settle(h)
+    check("R1A-5: nothing is delivered while the main thermostat is unavailable", f2_of(h) == "heat", f2_of(h))
+    h.set_source("cool"); await settle(h)
+    check("R1A-5: ...it is when the main thermostat is back", f2_of(h) == "cool", f2_of(h))
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make(fo, modes=("off", "heat", "cool", "heat_cool"), states={"climate.f2": full("off")}, entry_id="r3j")
+    h.states_map["climate.f2"] = gone()
+    await c.async_set_mode("heat_cool"); await settle(h)
+    back(h, c, full("off")); await settle(h)
+    check("R1A-5: a follower without Heat/Cool gets Heat for it", f2_of(h) == "heat", f2_of(h))
+    h, c = await owed("r3k")
+    await c.async_set_mode("off"); await settle(h)
+    saved = c._data_to_save()
+    c.async_stop()
+    c = controller_mod.ComfortController(h, c.entry); h.controller = c
+    async def stored_owed(): return saved
+    c._store.async_load = stored_owed
+    await c.async_load(); c.async_start(); await settle(h)
+    back(h, c, full()); await settle(h)
+    check("R1A-5: what a follower is owed survives a restart", f2_of(h) == "off", f2_of(h))
+
+    CLOCK["now"] = saved_now
+
+
+# --- Packet 07: Home Assistant's unit system changes: saved temperatures and options are converted, once.
+async def run_unit_change():
+    import json
+    saved_now = CLOCK["now"]
+    F, C = "\u00b0F", "\u00b0C"
+    at(2027, 1, 5, 12, 0)
+
+    def thermostat(unit, target, current, state="heat"):
+        low, high = (5, 35) if unit == C else (40, 95)
+        return State(state, {"hvac_modes": ["off", "heat", "cool"], "current_temperature": current, "temperature": target,
+                             "min_temp": low, "max_temp": high, "hvac_action": "idle", "supported_features": 1})
+
+    def house(unit, target, current):
+        h = Hass(["off", "heat", "cool"]); h.apply_updates = True
+        h.config.units.temperature_unit = unit
+        h.states_map[SRC] = thermostat(unit, target, current)
+        return h
+
+    def as_stored(c): return json.loads(json.dumps(c._data_to_save()))
+
+    async def boot(h, entry):
+        if convert := getattr(controller_mod, "async_convert_units", None):
+            await convert(h, entry)
+        c = controller_mod.ComfortController(h, entry); h.controller = c
+        await c.async_load(); c.async_start(); await settle(h)
+        return c
+
+    def make_entry(entry_id, options, **data):
+        return types.SimpleNamespace(entry_id=entry_id, title="U", options=dict(options), data={"climate_entity": SRC, **data})
+
+    def key(entry_id, suffix=""): return f"comfort_schedule.{entry_id}{suffix}"
+
+    def block(heat, cool): return {"start": 0, "heat": heat, "cool": cool, "label": "Home", "mode": None, "fan": None}
+
+    def stored_data(heat, cool, hold, vac, before, restore, **more):
+        return {"schedule": [[block(heat, cool)] for _ in range(7)], "schedule_enabled": True,
+                "hold": {"heat": hold[0], "cool": hold[1], "until": None, "started": CLOCK["now"].isoformat()},
+                "vacation": {"start": (CLOCK["now"] + timedelta(days=5)).isoformat(), "end": (CLOCK["now"] + timedelta(days=9)).isoformat(),
+                             "heat": vac[0], "cool": vac[1], "before": list(before)},
+                "window_restore": {"mode": "heat", "heat": restore[0], "cool": restore[1], "fan": None},
+                "window_phase": "open", "window_last": {"binary_sensor.w": True},
+                "applied_through": CLOCK["now"].isoformat(), "filter_since": "2027-01-01", **more}
+
+    def temps(c):
+        p = c.week[0][0]
+        v = c.vacation or {}
+        r = c._window_restore or {}
+        return ((p.heat, p.cool), c.hold and (c.hold.heat, c.hold.cool), (v.get("heat"), v.get("cool")),
+                tuple(v.get("before") or ()), (r.get("heat"), r.get("cool")))
+
+    f_options = {"deadband": 3, "off_fallback_temperature": 50, "away_heat": 62, "away_cool": 80, "cold_snap_below": 14,
+                 "degree_day_base": 65, "min_progress": 1.0, "wrong_way": 0.8, "changeover_margin": 1.0, "similar_weather": 10,
+                 "cold_snap_setback": 3, "follower_entities": ["climate.up"], "follower_offsets": {"climate.up": -2},
+                 "window_entities": ["binary_sensor.w"], "heat_minutes": 45}
+    c_want = {"deadband": 1.5, "off_fallback_temperature": 10, "away_heat": 16.5, "away_cool": 26.5, "cold_snap_below": -10,
+              "degree_day_base": 18.5, "min_progress": 0.6, "wrong_way": 0.4, "changeover_margin": 0.5, "similar_weather": 5.5,
+              "cold_snap_setback": 1.5, "follower_offsets": {"climate.up": -1.0}, "heat_minutes": 45}
+    f_data = lambda: stored_data(68, 74, (70, 76), (59, 86), (68, 74), (69, 75))
+    c_temps = ((20, 23.5), (21, 24.5), (15, 30), (20, 23.5), (20.5, 24))
+
+    # A restart into the other unit, with what v1.6.0 saved (no unit; the learning store is the witness).
+    STORED.clear()
+    STORED[key("u1")] = f_data()
+    STORED[key("u1", ".learning")] = {"unit": F, "samples": [], "suggestions": {"log": [{"t": CLOCK["now"].isoformat(), "heat": 70}], "dismissed": ["x"]}}
+    h = house(C, 21, 20); h.states_map["binary_sensor.w"] = State("on", {})
+    entry = make_entry("u1", f_options)
+    c = await boot(h, entry)
+    check("P07: °F->°C restart: week, hold, vacation and window restore are converted", temps(c) == c_temps, temps(c))
+    check("P07: °F->°C restart: the options are converted", {k: entry.options.get(k) for k in c_want} == c_want, entry.options)
+    check("P07: ...and the unit is recorded in the entry and the store", entry.data.get("unit") == C and c._data_to_save().get("unit") == C, (entry.data, c._data_to_save().get("unit")))
+    check("P07: the suggestion log (old unit) is dropped, dismissals kept", c.suggestions.log == [] and c.suggestions.dismissed == ["x"], c.suggestions.dump())
+    # Crash between converting the options and saving the store: neither is converted twice.
+    before = dict(entry.options); c.async_stop()
+    h = house(C, 21, 20); h.states_map["binary_sensor.w"] = State("on", {})
+    c = await boot(h, entry)  # STORED still holds the old-unit data
+    check("P07: crash before the store was saved: the store is converted, the options not again", temps(c) == c_temps and entry.options == before, (temps(c), entry.options))
+    # A converted store is left alone on the next start, and going back lands within a degree.
+    STORED[key("u1")] = as_stored(c); c.async_stop()
+    c = await boot(h, entry)
+    check("P07: a converted store is not converted again", temps(c) == c_temps and entry.options == before, temps(c))
+    STORED[key("u1")] = as_stored(c); c.async_stop()
+    h = house(F, 70, 68); h.states_map["binary_sensor.w"] = State("on", {})
+    c = await boot(h, entry)
+    f_temps = ((68, 74), (70, 76), (59, 86), (68, 74), (69, 75))
+    check("P07: °F->°C->°F lands within a degree", all(abs(a - b) <= 1 for x, y in zip(temps(c), f_temps) for a, b in zip(x, y)), temps(c))
+    check("P07: ...options too", entry.options["deadband"] == 3 and abs(entry.options["away_heat"] - 62) <= 1 and entry.options["follower_offsets"] == {"climate.up": -2.0}, entry.options)
+    c.async_stop()
+
+    # °C -> °F restart, the runtime store as the only witness.
+    STORED.clear()
+    STORED[key("u2")] = stored_data(20, 23.5, (21, 24.5), (15, 30), (20, 23.5), (20.5, 24))
+    STORED[key("u2", ".runtime")] = {"unit": C, "days": {}}
+    h = house(F, 70, 68); h.states_map["binary_sensor.w"] = State("on", {})
+    entry = make_entry("u2", {"deadband": 1.5, "away_heat": 16.5, "window_entities": ["binary_sensor.w"], "similar_weather": 5.5})
+    c = await boot(h, entry)
+    check("P07: °C->°F restart: converted to whole degrees", temps(c) == f_temps, temps(c))
+    check("P07: °C->°F restart: options", (entry.options["deadband"], entry.options["away_heat"], entry.options["similar_weather"]) == (3, 62, 10), entry.options)
+    c.async_stop()
+
+    # No unit change: v1.6.0 data is loaded as it was, only the unit is noted.
+    STORED.clear()
+    STORED[key("u3")] = f_data()
+    STORED[key("u3", ".learning")] = {"unit": F, "samples": []}
+    STORED[key("u3", ".runtime")] = {"unit": F, "days": {}}
+    h = house(F, 70, 68); h.states_map["binary_sensor.w"] = State("on", {})
+    entry = make_entry("u3", f_options)
+    DELAYED.clear()
+    c = await boot(h, entry)
+    check("P07: same unit: schedule, hold, vacation and options are unchanged", temps(c) == f_temps and entry.options == f_options, (temps(c), entry.options))
+    check("P07: ...and the unit is saved", c._data_to_save().get("unit") == F and entry.data.get("unit") == F and (key("u3"), 1) in DELAYED, DELAYED)
+    c.async_stop()
+    # One witness already in the current unit (re-saved since a change under v1.6.0): nothing is converted.
+    STORED[key("u3", ".learning")] = {"unit": C, "samples": []}
+    h = house(F, 70, 68); h.states_map["binary_sensor.w"] = State("on", {})
+    entry = make_entry("u3", f_options)
+    c = await boot(h, entry)
+    check("P07: a witness in the current unit wins over a stale one", temps(c) == f_temps and entry.options == f_options, temps(c))
+    c.async_stop()
+
+    # A live change: the event, the reload, and a thermostat that still shows the old unit.
+    async def live(entry_id, old, new, target, current, week, hold, options, report=True):
+        STORED.clear()
+        STORED[key(entry_id)] = stored_data(*week, hold, week, week, week, window_phase=None, window_restore=None)
+        STORED[key(entry_id)]["vacation"] = None
+        h = house(old, target, current)
+        entry = make_entry(entry_id, options, unit=old)
+        STORED[key(entry_id)]["unit"] = old
+        c = await boot(h, entry)
+        advance(1)
+        h.config.units.temperature_unit = new
+        for ev, cb in list(h.listeners):
+            if ev == "core_config_updated": cb(Event({}))
+        SAVES.clear(); h.calls.clear()
+        await c.async_save_now()  # the unload
+        STORED.update(dict(SAVES))
+        check(f"P07: live {old}->{new}: the unload saves in the old unit", STORED[key(entry_id)].get("unit") == old, STORED[key(entry_id)])
+        c2 = await boot(h, entry)
+        return h, c2
+
+    for name, old, new, target, current, week, hold, options, want_week, want_hold, new_target, new_current in (
+        ("u4", F, C, 70, 68, (68, 74), (70, 76), {"deadband": 3}, (20, 23.5), (21, 24.5), 21, 20),
+        ("u5", C, F, 21, 20, (20, 23.5), (21, 24.5), {"deadband": 1.5}, (68, 74), (70, 76), 70, 68),
+    ):
+        h, c = await live(name, old, new, target, current, week, hold, options)
+        p = c.week[0][0]
+        check(f"P07: live {old}->{new}: not clamped to the old limits", (p.heat, p.cool) == want_week and (c.hold.heat, c.hold.cool) == want_hold,
+              (p, c.hold))
+        check(f"P07: live {old}->{new}: nothing written while it shows the old unit", h.calls == [], h.calls)
+        c._resync(None); await settle(h)
+        check(f"P07: ...nor at a resync", h.calls == [], h.calls)
+        advance(1)
+        # Its first report in the new unit: the old target, converted (not a change at the wall).
+        low, high = (5, 35) if new == C else (40, 95)
+        h.set_source(temperature=new_target - 2, current_temperature=new_current, min_temp=low, max_temp=high); await settle(h)
+        check(f"P07: live {old}->{new}: the first report is no manual hold, and the converted target is written",
+              (c.hold.heat, c.hold.cool) == want_hold and temp_of(h) == want_hold[0], (c.hold, h.calls))
+        advance(10); h.set_source(temperature=want_hold[0] - 1); await settle(h)
+        check(f"P07: ...and a later change at the wall is a hold again", c.hold.heat == want_hold[0] - 1, c.hold)
+        c.async_stop()
+
+    # A thermostat that never reports again: the wait ends by itself, still without clamping to its old limits.
+    h, c = await live("u6", F, C, 70, 68, (68, 74), (70, 76), {"deadband": 3})
+    async def silent(domain, service, data, blocking=False, return_response=False):  # takes it, reports nothing
+        h.calls.append((service, {k: v for k, v in data.items() if k != "entity_id"}))
+    h.services.async_call = silent
+    advance(6); c._resync(None); await settle(h)
+    check("P07: no new report: written after the wait", h.calls == [("set_temperature", {"temperature": 21.0})] and c.limits() == (5.0, 35.0) and c.hold.heat == 21, (h.calls, c.limits(), c.hold))
+    c.async_stop()
+    # A report that changes nothing (state_reported) ends the wait too.
+    h, c = await live("u7", F, C, 70, 68, (68, 74), (70, 76), {"deadband": 3})
+    advance(1); h.states_map[SRC].last_reported = CLOCK["now"]; c._resync(None); await settle(h)
+    check("P07: any new report ends the wait", temp_of(h) == 21, h.calls)
+    c.async_stop()
+
+    # Packet 09 (R2B-2): no unit recorded, but the numbers can only be the current unit: re-entered since the change.
+    for name, current, witness, week, options in (
+        ("u8", C, F, (20, 23.5), {"deadband": 1.5, "away_heat": 16.5}),
+        ("u9", F, C, (68, 74), {"deadband": 3, "away_heat": 62}),
+        ("u10", C, F, (32, 35), {"deadband": 1.5, "away_heat": 16.5}),  # clamped by the change under v1.6.0: can't be recovered
+    ):
+        STORED.clear()
+        STORED[key(name)] = stored_data(*week, week, week, week, week)
+        STORED[key(name, ".learning")] = {"unit": witness, "samples": []}
+        h = house(current, week[0], week[0]); h.states_map["binary_sensor.w"] = State("on", {})
+        entry = make_entry(name, {**options, "window_entities": ["binary_sensor.w"]})
+        c = await boot(h, entry)
+        p = c.week[0][0]
+        check(f"P09: {week[0]}/{week[1]} in a {current} house with a {witness} witness is not converted",
+              (p.heat, p.cool, c.hold.heat) == (*week, week[0]), (p, c.hold))
+        check(f"P09: ...nor are its options ({name})", {k: entry.options[k] for k in options} == options, entry.options)
+        c.async_stop()
+    STORED.clear()
+    STORED[key("u11")] = stored_data(32, 35, (32, 35), (32, 35), (32, 35), (32, 35), unit=F)
+    h = house(C, 21, 20); h.states_map["binary_sensor.w"] = State("on", {})
+    c = await boot(h, make_entry("u11", {"window_entities": ["binary_sensor.w"]}))
+    check("P09: data that carries its own unit is converted whatever its numbers", c.week[0][0].heat == 5, c.week[0][0])
+    c.async_stop()
+
+    # Packet 09 (R2B-3): the room temperature is in the old unit until the thermostat reports after the change.
+    h, c = await live("u12", F, C, 70, 68, (68, 74), (70, 76), {"deadband": 3})
+    check("P09: after a live change the temperatures are stale", getattr(c, "temperatures_stale", None) is True)
+    advance(1); h.set_source(current_temperature=20, temperature=21, min_temp=5, max_temp=35); await settle(h)
+    check("P09: ...until the thermostat reports", getattr(c, "temperatures_stale", None) is False)
+    c.async_stop()
+
+    STORED.clear()
+    CLOCK["now"] = saved_now
+
+
+# --- Packet 09: followers in virtual Off, after a missed mode, and when one of them times out.
+async def run_packet09():
+    saved_now = CLOCK["now"]
+    def follower(state, modes=("off", "heat", "cool"), temp=60):
+        return State(state, {"hvac_modes": list(modes), "temperature": temp, "min_temp": 40, "max_temp": 95})
+    def follow(h, c, state, eid="climate.f2"):
+        old = h.states_map[eid]; h.states_map[eid] = state
+        c._window_device_changed(Event({"entity_id": eid, "old_state": old, "new_state": state}))
+    def f_of(h, eid="climate.f2"): return str(h.states_map[eid].state)
+    fo = {"follower_entities": ["climate.f2"]}
+
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make({**fo, "off_fallback_temperature": 45}, modes=("heat", "cool"),
+                                 states={"climate.f2": follower("heat")}, entry_id="p09a")
+    await c.async_set_mode("off"); await settle(h)
+    advance(10); h.set_source("cool"); await settle(h)
+    check("P09: a wall change that virtual Off puts back isn't copied to the followers",
+          f_of(h) == "off" and h.states_map[SRC].state == "heat", (f_of(h), h.states_map[SRC].state))
+    c.async_stop()
+
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make({**fo, "window_entities": ["binary_sensor.w"], "window_delay": 0},
+                                 states={"climate.f2": follower("heat"), "binary_sensor.w": State("off", {})}, entry_id="p09b")
+    def window(value):
+        h.states_map["binary_sensor.w"] = State(value, {}); c._update_windows()
+    follow(h, c, follower("unavailable")); await settle(h)
+    await c.async_set_mode("cool"); await settle(h)  # the follower misses it
+    h.set_source("unavailable"); await settle(h)
+    follow(h, c, follower("off")); await settle(h)  # back, off, before the main thermostat
+    window("on"); await settle(h)
+    h.set_source("cool"); await settle(h)
+    window("off"); await settle(h)
+    check("P09: a follower still owed a mode isn't taken as turned off by hand before a pause", f_of(h) == "cool", f_of(h))
+    c.async_stop()
+
+    # One follower timing out must not stop the next one.
+    def times_out(h, service_down):
+        real = h._call
+        async def call(domain, service, data, blocking=False, return_response=False):
+            if data.get("entity_id") == "climate.f1" and service == service_down:
+                raise TimeoutError("cloud")
+            return await real(domain, service, data, blocking, return_response)
+        h.services.async_call = call
+    two = {"follower_entities": ["climate.f1", "climate.f2"], "off_fallback_temperature": 45}
+    for name, service, modes, want in (
+        ("native Off", "set_hvac_mode", ("off", "heat", "cool"), ("off", 60)),
+        ("fallback mode", "set_hvac_mode", ("heat", "cool"), ("heat", 45)),
+        ("fallback set point", "set_temperature", ("heat", "cool"), ("heat", 45)),
+    ):
+        at(2026, 9, 24, 12, 0)
+        h, c, _ = await feature_make(two, states={
+            "climate.f1": follower("cool", modes), "climate.f2": follower("cool", modes, 60)}, entry_id="p09d")
+        h.states_map["climate.f1"] = follower("cool", modes)
+        h.states_map["climate.f2"] = follower("cool", modes)
+        times_out(h, service)
+        try:
+            await c._async_set_followers_off(45)
+        except TimeoutError:
+            pass
+        got = (f_of(h), temp_of(h, "climate.f2"))
+        check(f"P09: a follower timing out ({name}) doesn't stop the next one", got[0] == want[0] and (name == "native Off" or got[1] == want[1]), got)
+        c.async_stop()
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make(two, states={"climate.f1": follower("heat"), "climate.f2": follower("heat")}, entry_id="p09e")
+    h.states_map["climate.f1"] = follower("heat"); h.states_map["climate.f2"] = follower("heat")
+    times_out(h, "set_temperature")
+    try:
+        await c._async_write_followers(70, 76)
+    except TimeoutError:
+        pass
+    check("P09: a follower timing out on its set point doesn't stop the next one", temp_of(h, "climate.f2") == 70, temp_of(h, "climate.f2"))
+    c.async_stop()
+
+    CLOCK["now"] = saved_now
+
+
+# --- Packet 06: early start modes, startup order, stored presence, huge numbers, saves after stop.
+async def run_planning_pass1():
+    saved_now = CLOCK["now"]
+    def sched(mode=None, cool=80):
+        wake = {"start": 390, "heat": 68, "cool": cool, "label": "Wake"}
+        if mode: wake["mode"] = mode
+        return [{"start": 0, "heat": 62, "cool": 80, "label": "Sleep"}, wake]
+    async def early(entry_id, mode=None, modes=("off", "heat", "cool"), pick=None, temp=65, cool=80, kind="heat"):
+        at(2026, 9, 24, 5, 0)
+        h, c, _ = await feature_make({"early_start_max": 90}, schedule=sched(mode, cool), modes=modes, entry_id=entry_id)
+        if pick:
+            await c.async_set_mode(pick); await settle(h)
+        c.learning.samples = [{"t": (CLOCK["now"] - timedelta(days=i)).isoformat(), "kind": kind, "rate": 4.0, "out": None} for i in range(5, 0, -1)]
+        h.set_source(current_temperature=temp); await settle(h)
+        at(2026, 9, 24, 6, 0); c._changeover_tick(None); await settle(h)
+        return h, c
+    h, c = await early("p6a", "cool")
+    check("R1B-5: no early heating for a block that switches to Cool", c.status() == "schedule" and temp_of(h) == 62, (c.status(), temp_of(h)))
+    h, c = await early("p6b", "heat", pick="cool", temp=65)
+    check("R1B-5: no early heating while in Cool", c.status() == "schedule", c.status())
+    h, c = await early("p6c", "heat", pick="heat_cool", temp=78, cool=74, kind="cool")
+    check("R1B-5: no early cooling for a block that switches to Heat", c.status() == "schedule", c.status())
+    h, c = await early("p6d", "heat_cool")
+    check("R1B-5: a Heat/Cool block still starts early from Heat", c.status() == "early", c.status())
+    h, c = await early("p6e")
+    check("R1B-5: (setup) early start running", c.status() == "early", c.status())
+    week = [sched("cool") for _ in range(7)]
+    await c.async_set_schedule(week); await settle(h)
+    check("R1B-5: editing the block's mode to Cool stops the early start", c.status() == "schedule" and c.early_info() is None, c.status())
+
+    # R1B-3: a vacation that ended while down, paused, with a window open at start.
+    at(2026, 9, 24, 12, 0)
+    day = [{"start": 0, "heat": 68, "cool": 74, "label": "Home"}]
+    async def restart(saved, options, states, entry_id):
+        h = Hass(["off", "heat", "cool"])
+        h.states_map.update(states)
+        e = types.SimpleNamespace(entry_id=entry_id, title="Feat", options={"deadband": 3, **options},
+                                  data={"climate_entity": SRC, "initial_schedule": [day for _ in range(7)]})
+        c = controller_mod.ComfortController(h, e); h.controller = c
+        async def stored(): return saved
+        c._store.async_load = stored
+        DELAYED.clear()
+        await c.async_load(); c.async_start(); await settle(h)
+        return h, c
+    base = {"schedule": [day for _ in range(7)], "filter_since": "2026-09-01", "applied_through": CLOCK["now"].isoformat()}
+    ended = {**base, "schedule_enabled": False,
+             "vacation": {"start": (CLOCK["now"] - timedelta(days=3)).isoformat(), "end": (CLOCK["now"] - timedelta(hours=1)).isoformat(),
+                          "heat": 55, "cool": 85, "before": [70, 76]}}
+    h, c = await restart(ended, {"window_entities": ["binary_sensor.w"], "window_delay": 0}, {"binary_sensor.w": State("on", {})}, "p6f")
+    check("R1B-3: window open at start: the pause restores the set points from before the vacation",
+          c.window_suppressed and (c._window_restore or {}).get("heat") == 70, c._window_restore)
+    h.states_map["binary_sensor.w"] = State("off", {}); c._update_windows(); await settle(h)
+    check("R1B-3: ...and they are written when the window closes", h.states_map[SRC].state == "heat" and temp_of(h) == 70, (h.states_map[SRC].state, temp_of(h)))
+    h, c = await restart(ended, {"window_entities": ["binary_sensor.w"], "window_delay": 0, "window_open_delay": 5},
+                         {"binary_sensor.w": State("on", {})}, "p6g")
+    check("R1B-3: with an open delay the set points are written at once", c._window_phase == "pending" and temp_of(h) == 70, (c._window_phase, temp_of(h)))
+
+    # R1B-4: a stored away / left_at that isn't carried on is dropped from storage.
+    pres = {"presence_entities": ["person.a"], "away_heat": 62, "away_cool": 80, "away_delay": 10}
+    left = (CLOCK["now"] - timedelta(minutes=30)).isoformat()
+    for name, stored in (("away", {"away": True}), ("countdown", {"left_at": left})):
+        h, c = await restart({**base, **stored}, pres, {"person.a": State("home", {})}, "p6h" + name)
+        check(f"R1B-4: someone home at start: the stored {name} is saved away",
+              (f"comfort_schedule.p6h{name}", 1) in DELAYED and not c._was_away and c._saved_left_at is None, (DELAYED, c._was_away, c._saved_left_at))
+        h, c = await restart({**base, **stored}, pres, {}, "p6i" + name)
+        check(f"R1B-4: ...(presence not loaded: the {name} is kept)", c._data_to_save()["away"] == stored.get("away", False) and c._data_to_save()["left_at"] == stored.get("left_at"))
+        DELAYED.clear()
+        h.states_map["person.a"] = State("home", {}); c._presence_changed(None); await settle(h)
+        check(f"R1B-4: ...presence then says home: the {name} is saved away",
+              (f"comfort_schedule.p6i{name}", 1) in DELAYED and not c._was_away and c._saved_left_at is None, DELAYED)
+        h, c = await restart({**base, **stored}, pres, {}, "p6j" + name)
+        DELAYED.clear(); advance(11); c._presence_wait_over(None); await settle(h)
+        check(f"R1B-4: the presence wait runs out: the {name} is saved away",
+              (f"comfort_schedule.p6j{name}", 1) in DELAYED and not c._was_away and c._saved_left_at is None, DELAYED)
+
+    # R1B-6: numbers too big to convert are a readable ValueError, not an OverflowError.
+    h, c, _ = await feature_make(entry_id="p6k")
+    h2, c2, _ = await feature_make({"cooling_enabled": False}, entry_id="p6l")
+    for who, ctl, block in (
+        ("start", c, {"start": float("inf"), "heat": 68, "cool": 74}),
+        ("heat", c, {"start": 0, "heat": 10**400, "cool": 74}),
+        ("heat-only start", c2, {"start": float("inf"), "heat": 68}),
+        ("heat-only heat", c2, {"start": 0, "heat": 10**400}),
+    ):
+        try:
+            await ctl.async_set_schedule([[block] for _ in range(7)]); got = "accepted"
+        except ValueError:
+            got = "ValueError"
+        except OverflowError:
+            got = "OverflowError"
+        check(f"R1B-6: an oversized {who} is rejected as invalid", got == "ValueError", got)
+
+    # R1C-2: a stopped controller schedules no saves; the awaited final save still works.
+    at(2026, 9, 24, 12, 0)
+    h, c, _ = await feature_make(entry_id="p6m")
+    c.async_stop(); c.async_stop()
+    DELAYED.clear(); SAVES.clear()
+    c._save(); c._save_runtime(); c._save_learning()
+    check("R1C-2: no delayed save once stopped", not DELAYED, DELAYED)
+    await c.async_save_now()
+    check("R1C-2: the final save after stopping writes all three stores", len(SAVES) == 3, [k for k, _ in SAVES])
+
+    CLOCK["now"] = saved_now

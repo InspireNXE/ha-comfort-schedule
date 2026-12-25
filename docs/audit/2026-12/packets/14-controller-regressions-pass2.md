@@ -2,7 +2,7 @@
 
 Rating: Mechanical (each item is reproduced). Findings: P2A-1..P2A-8. Runner: Sonnet, high.
 Files: custom_components/comfort_schedule/controller.py, custom_components/comfort_schedule/suggestions.py (only if needed for item 6), tools/emu_test.py.
-Repro script for items 1-7 (read-only harness use; run as `python repro.py W:/ha-comfort-schedule` from its folder): C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p2a\repro.py. Port each case into tools/emu_test.py as a check, show it FAIL before your fix, pass after.
+Repro script for items 1-7 (read-only harness use; run as `python repro.py W:/ha-comfort-schedule` from its folder): scratchpad\p2a\repro.py. Port each case into tools/emu_test.py as a check, show it FAIL before your fix, pass after.
 
 ## Items
 1. P2A-1 (Medium): `_async_write_followers` now treats a follower "within one of its steps" of the wanted value as in place before anything was sent (`if data and all(_rounded(...))`). With no `target_temp_step` attribute `_rounded` assumes step 1.0, so a 20.0 -> 20.5 plan change is never written to the follower. Fix: treat within-a-step as in place only when this exact data was already sent to that follower (`_follower_sent[entity][0] == data`) and it now reports a rounded value. The first write always goes out.

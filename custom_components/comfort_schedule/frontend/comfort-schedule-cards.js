@@ -7,6 +7,7 @@
   const DOMAIN = "comfort_schedule";
   const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const STEP_MIN = 5;
+  const PAUSING = "Contact open · pausing in "; // starts the window countdown line
 
   const esc = (s) =>
     String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -227,9 +228,11 @@
       --cs-cool-ink: color-mix(in srgb, var(--cs-cool) var(--cs-ink), var(--cs-text));
       --cs-fan-ink: color-mix(in srgb, var(--cs-fan) var(--cs-ink), var(--cs-text));
       --cs-accent-ink: color-mix(in srgb, var(--cs-accent) var(--cs-ink), var(--cs-text));
-      --cs-accent-fill: color-mix(in srgb, var(--cs-accent) var(--cs-ink), #000);
+      /* White text goes on this one, so it's darkened on dark themes too. */
+      --cs-accent-fill: color-mix(in srgb, var(--cs-accent) 57%, #000);
     }
-    :host([light]) { --cs-ink: 57%; }
+    /* Secondary text also sits on the grey panels, where the theme's own grey is too pale on light cards. */
+    :host([light]) { --cs-ink: 57%; --cs-muted: color-mix(in srgb, var(--secondary-text-color, #727272) 70%, var(--cs-text)); }
     ha-card { padding: 16px; display: grid; gap: 16px; color: var(--cs-text); }
     .muted { color: var(--cs-muted); }
     .small { font-size: var(--ha-font-size-s, 12px); }
@@ -291,6 +294,7 @@
     .pop dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
     [data-pop] { cursor: pointer; }
     .heading { min-width: 0; }
+    .heading .sub { text-wrap: balance; }
     /* Runtime change vs the stretch before ("↑12%"). */
     .chg { display: inline-flex; align-items: center; color: var(--cs-muted); --mdc-icon-size: 13px; font-variant-numeric: tabular-nums; }
     .chg ha-icon { display: inline-flex; }
@@ -306,7 +310,11 @@
     .range button:hover { color: var(--cs-text); }
     .range button.on { background: var(--cs-bg); color: var(--cs-text); box-shadow: 0 1px 2px rgba(0,0,0,.15); font-weight: var(--ha-font-weight-medium, 500); }
     /* A button in a card header, the same height as the .range switch beside other titles. */
-    .btn.hbtn { height: 28px; padding: 0 10px; gap: 4px; font-size: var(--ha-font-size-s, 12px); --mdc-icon-size: 16px; }
+    .btn.hbtn { height: 28px; padding: 0 10px; gap: 4px; font-size: var(--ha-font-size-s, 12px); --mdc-icon-size: 16px; position: relative; }
+    .btn.hbtn::before, .range button::before { content: ""; position: absolute; }
+    .btn.hbtn::before { inset: -7px 0; }
+    .range button { position: relative; }
+    .range button::before { inset: -10px 0; }
   `;
 
   // Visual editor forms. Home Assistant renders these with its own form controls, so every
@@ -803,7 +811,8 @@
       font: inherit; font-size: var(--ha-font-size-s, 12px); font-variant-numeric: tabular-nums; color: var(--cs-muted);
       --mdc-icon-size: 15px;
     }
-    button.stat { cursor: pointer; }
+    button.stat { cursor: pointer; position: relative; }
+    button.stat::before { content: ""; position: absolute; inset: -11px 0; }
     button.stat:hover { color: var(--cs-text); }
     .stat.low { color: var(--cs-bad); }
     .pill {
@@ -814,13 +823,19 @@
     .pill.cooling { background: color-mix(in srgb, var(--cs-cool) 16%, var(--cs-bg)); color: var(--cs-cool-ink); }
     .pill.fan { background: color-mix(in srgb, var(--cs-fan) 16%, var(--cs-bg)); color: var(--cs-fan-ink); }
     /* Schedule status: "Now -> Next" with progress, or Hold / Paused. Same height in every state. */
-    .st { border-radius: 12px; padding: 10px 14px; min-height: 72px; box-sizing: border-box; background: var(--cs-soft); display: grid; align-items: center; gap: 12px; }
+    .st { border-radius: 12px; padding: 10px 14px; min-height: 72px; box-sizing: border-box; background: var(--cs-soft); display: grid; align-content: center; align-items: center; gap: 12px; }
     .st.follow { grid-template-columns: minmax(0, 1fr) minmax(84px, auto) minmax(0, 1fr); }
+    /* A name on two lines: keep the captions either side level. */
+    .st.follow > :not(.mid) { align-self: start; }
     .st.hold { background: color-mix(in srgb, var(--cs-warn) 12%, var(--cs-bg)); }
-    .st .cap { font-size: 11px; font-weight: var(--ha-font-weight-medium, 500); letter-spacing: .09em; text-transform: uppercase; color: var(--cs-muted); }
-    .st .who { display: flex; align-items: center; gap: 6px; margin-top: 3px; min-width: 0; font-size: var(--ha-font-size-m, 14px); }
+    .st .cap { display: block; font-size: 11px; font-weight: var(--ha-font-weight-medium, 500); letter-spacing: .09em; text-transform: uppercase; white-space: nowrap; color: var(--cs-muted); }
+    .st .who { display: flex; align-items: flex-start; gap: 6px; margin-top: 3px; min-width: 0; font-size: var(--ha-font-size-m, 14px); }
     .st .who .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; background: var(--bc); }
-    .st .who .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* Level with the name's first line, also when it takes two. */
+    .st .who .sw { margin-top: calc((1lh - 10px) / 2); }
+    .st .who ha-icon { margin-top: calc((1lh - 16px) / 2); }
+    .st .who .lbl { min-width: 0; overflow: hidden; overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; text-wrap: balance; }
+    .st.window .who .lbl { -webkit-line-clamp: 3; }
     .st .rng { margin-top: 1px; font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); font-variant-numeric: tabular-nums; }
     .st .now .rng { padding-left: 16px; } .st .next .rng { padding-right: 16px; }
     .st .now .lbl { font-weight: var(--ha-font-weight-medium, 500); }
@@ -828,7 +843,7 @@
     .st .mid { text-align: center; font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
     .st .bar { height: 4px; margin-top: 6px; border-radius: 2px; overflow: hidden; background: color-mix(in srgb, var(--cs-text) 12%, transparent); }
     .st .bar i { display: block; height: 100%; border-radius: 2px; background: var(--bc); }
-    .st.hold { --hc: color-mix(in srgb, var(--cs-warn) 75%, var(--cs-text)); }
+    .st.hold { --hc: color-mix(in srgb, var(--cs-warn) calc(var(--cs-ink) * .75), var(--cs-text)); }
     .st.hold .now .cap, .st.hold .now ha-icon { color: var(--hc); }
     .st .now .who ha-icon { --mdc-icon-size: 16px; flex: none; color: var(--cs-muted); }
     .st.hold .now .lbl { font-variant-numeric: tabular-nums; }
@@ -838,6 +853,8 @@
       font: inherit; font-size: var(--ha-font-size-s, 12px); font-variant-numeric: tabular-nums; color: var(--cs-text);
       border: 1px solid color-mix(in srgb, var(--cs-text) 16%, transparent); background: color-mix(in srgb, var(--cs-bg) 55%, transparent);
     }
+    .st .until { position: relative; }
+    .st .until::before { content: ""; position: absolute; inset: -10px 0; }
     .st .until:hover, .st .until.open { background: var(--cs-bg); border-color: color-mix(in srgb, var(--cs-text) 30%, transparent); }
     .st .until ha-icon { --mdc-icon-size: 16px; color: var(--cs-muted); transition: transform .15s; }
     /* Times have no descenders, so they look high next to the chevron; drop them a pixel. */
@@ -845,7 +862,7 @@
     .st .until.open ha-icon { transform: rotate(180deg); }
     .st.away { background: color-mix(in srgb, var(--cs-muted) 10%, var(--cs-bg)); }
     .st.away .now .cap, .st.away .now ha-icon { color: var(--cs-muted); }
-    .st.early .now .cap { color: var(--cs-accent-ink); }
+    .st.early .now .cap { color: color-mix(in srgb, var(--cs-accent) calc(var(--cs-ink) * .85), var(--cs-text)); }
     /* Vacation form, in the popup. */
     .pop:has(.vac) { padding: 12px; width: min(300px, calc(100% - 16px)); box-sizing: border-box; }
     .vac { display: grid; gap: 10px; margin: 0; }
@@ -853,8 +870,8 @@
     .vac .vh ha-icon { color: var(--cs-warn); }
     .vac label { display: grid; gap: 4px; min-width: 0; }
     .vac label span { font-size: 11px; font-weight: var(--ha-font-weight-medium, 500); color: var(--cs-muted); }
-    .vac label.heat span { color: var(--cs-heat); }
-    .vac label.cool span { color: var(--cs-cool); }
+    .vac label.heat span { color: var(--cs-heat-ink); }
+    .vac label.cool span { color: var(--cs-cool-ink); }
     .vac input {
       font: inherit; color: var(--cs-text); background: var(--cs-bg); min-width: 0; box-sizing: border-box; width: 100%;
       border: 1px solid var(--cs-line); border-radius: 8px; padding: 6px 8px; color-scheme: light dark;
@@ -865,23 +882,24 @@
     .vac .vb { display: flex; justify-content: flex-end; gap: 8px; }
     /* Hold-length menu, shown in the card's popup. */
     .pop:has(.menu) { padding: 4px; min-width: 280px; max-width: min(340px, calc(100% - 16px)); }
-    .mi .ml { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mi .mt { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; column-gap: 10px; min-width: 0; }
+    .mi .ml { min-width: 0; overflow-wrap: anywhere; }
     .menu { display: grid; gap: 2px; }
     .mi {
-      display: grid; grid-template-columns: 20px minmax(0, 1fr) auto 18px; align-items: center; gap: 10px; width: 100%;
+      display: grid; grid-template-columns: 20px minmax(0, 1fr) 18px; align-items: center; gap: 10px; width: 100%;
       padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--cs-text); cursor: pointer;
       font: inherit; font-size: var(--ha-font-size-m, 14px); text-align: left;
     }
     .mi:hover, .mi:focus-visible { background: var(--cs-soft); outline: none; }
     .mi .mic { --mdc-icon-size: 18px; color: var(--cs-muted); }
-    .mi .me { font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .mi .me { font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); font-variant-numeric: tabular-nums; }
     .mi .mck { --mdc-icon-size: 18px; color: var(--cs-accent-ink); visibility: hidden; }
     .mi.on { background: color-mix(in srgb, var(--cs-accent) 12%, var(--cs-bg)); }
     .mi.on .mic, .mi.on .ml { color: var(--cs-accent-ink); }
     .mi.on .mck { visibility: visible; }
     /* Resume: styled like the Next column, but a button. */
     .st .resume {
-      justify-self: end; min-width: 0; max-width: 100%; box-sizing: border-box; font: inherit; color: inherit; text-align: right; cursor: pointer;
+      justify-self: end; min-width: 0; max-width: calc(100% + 10px); box-sizing: border-box; font: inherit; color: inherit; text-align: right; cursor: pointer;
       padding: 6px 10px; margin: -6px -10px -6px 0; border-radius: 10px; border: 1px solid var(--cs-line); background: var(--cs-bg);
     }
     .st .resume:hover { border-color: color-mix(in srgb, var(--cs-accent) 50%, var(--cs-line)); }
@@ -890,9 +908,21 @@
     /* Phone width: a little more room for the period names either side. */
     @container (max-width: 400px) {
       .st { gap: 8px; padding: 10px 12px; }
-      .st .resume { padding: 6px 8px; margin-right: -6px; }
-      .st.paused { grid-template-columns: minmax(0, 1fr) auto; }
+      .st .cap { letter-spacing: .04em; }
+      .st .resume { padding: 6px 8px; margin-right: -6px; max-width: calc(100% + 6px); }
+      /* A long middle ("until Sun 12:47 AM") wraps, so the names beside it keep their room. */
+      .st .mid { white-space: normal; text-wrap: balance; max-width: 116px; }
+      .st.window .mid { max-width: 96px; }
+      .st.paused { grid-template-columns: minmax(0, 1fr) fit-content(50%); }
       .st.paused .mid { display: none; }
+    }
+    @container (max-width: 300px) {
+      .st { gap: 6px; }
+      .st .mid, .st.window .mid { max-width: 84px; }
+      .st .until { padding-inline: 6px 4px; }
+      .st .resume { padding-inline: 6px; }
+      .chip .cv { font-size: 13px; }
+      .st .who .lbl { -webkit-line-clamp: 3; }
     }
     .pill.waiting { background: transparent; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 55%, transparent); color: color-mix(in srgb, var(--tc) var(--cs-ink), var(--cs-text)); }
     /* Range bar: orange zone below the heat point (where it heats), blue zone above the cool
@@ -911,12 +941,13 @@
       border-radius: 50%; background: var(--tc); border: 3px solid var(--cs-bg); cursor: grab; touch-action: none;
       box-shadow: 0 1px 3px rgba(0,0,0,.35); transition: transform .12s, box-shadow .12s;
     }
+    .band .thumb::before { content: ""; position: absolute; inset: -11px; border-radius: 50%; }
     .band .thumb:hover { transform: scale(1.1); }
     .band .thumb:focus-visible { outline: none; box-shadow: 0 1px 3px rgba(0,0,0,.35), 0 0 0 4px color-mix(in srgb, var(--tc) 35%, transparent); }
     .band .thumb.drag { cursor: grabbing; transform: scale(1.18); box-shadow: 0 2px 8px rgba(0,0,0,.4), 0 0 0 5px color-mix(in srgb, var(--tc) 25%, transparent); }
     .band .thumb .tip {
       position: absolute; bottom: 28px; left: 50%; transform: translateX(-50%); padding: 1px 7px; border-radius: 6px;
-      background: color-mix(in srgb, var(--tc) var(--cs-ink), #000); color: #fff; font-size: 11px; font-weight: var(--ha-font-weight-medium, 500); white-space: nowrap;
+      background: color-mix(in srgb, var(--tc) 57%, #000); color: #fff; font-size: 11px; font-weight: var(--ha-font-weight-medium, 500); white-space: nowrap;
       font-variant-numeric: tabular-nums; opacity: 0; pointer-events: none; transition: opacity .12s;
     }
     .band .thumb.drag .tip, .band .thumb:focus-visible .tip { opacity: 1; }
@@ -959,6 +990,13 @@
     .fanrow .fv { font-size: var(--ha-font-size-m, 14px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .fanrow .fv span { color: var(--cs-muted); font-size: var(--ha-font-size-s, 12px); }
     .fanrow .icons { display: flex; gap: 4px; }
+    @container (max-width: 400px) {
+      .fanrow { gap: 6px; padding-left: 12px; }
+      .fanrow .fl { gap: 8px; }
+      .fanrow .icons { gap: 2px; }
+      .fanrow .fv { white-space: normal; line-height: 1.25; }
+      .fanrow .fv span { white-space: nowrap; }
+    }
     .ibtn {
       width: 44px; height: 40px; border-radius: 10px; border: 1px solid transparent; background: transparent; padding: 0;
       color: var(--cs-muted); display: grid; place-items: center; cursor: pointer; --mdc-icon-size: 20px;
@@ -1022,15 +1060,16 @@
       font: inherit; text-align: left; font-variant-numeric: tabular-nums;
     }
     button.rtrow { cursor: pointer; }
-    button.rtrow:hover, button.rtrow.open { background: color-mix(in srgb, var(--cs-text) 8%, var(--cs-soft)); }
+    button.rtrow:hover, button.rtrow.open { background: color-mix(in srgb, var(--cs-text) 6%, var(--cs-soft)); }
     .rtrow .cap { font-size: 11px; font-weight: var(--ha-font-weight-medium, 500); letter-spacing: .09em; text-transform: uppercase; color: var(--cs-muted); line-height: 1.3; }
-    .rtrow .v { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--ha-font-size-m, 14px); white-space: nowrap; --mdc-icon-size: 18px; }
+    .rtrow .v { display: flex; align-items: center; gap: 6px; min-width: max-content; font-size: var(--ha-font-size-m, 14px); white-space: nowrap; --mdc-icon-size: 18px; }
     .rtrow .v ha-icon { color: var(--tc); flex: none; }
-    .rtrow .cmpx { text-align: right; font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); line-height: 1.3; white-space: normal; }
+    .rtrow .cmpx { min-width: 0; text-wrap: balance; text-align: right; font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); line-height: 1.3; white-space: normal; }
     /* Arrow, percentage and "heating" on one centred line (the arrow's box would otherwise set the baseline). */
-    .rtrow .cmpl { display: flex; justify-content: flex-end; align-items: center; white-space: pre; }
+    .rtrow .cmpl { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; white-space: pre; }
     .rtrow .tot { display: grid; gap: 2px; justify-items: end; }
     .rtrow .tot .v { font-size: var(--ha-font-size-s, 13px); --mdc-icon-size: 15px; }
+    @container (max-width: 400px) { .rtrow { gap: 8px; padding-inline: 12px; } }
     .spark { display: flex; align-items: stretch; gap: 4px; height: 34px; min-width: 0; }
     .spk {
       flex: 1 1 0; max-width: 16px; min-width: 6px; padding: 0; border: 0; border-radius: 3px; background: none; cursor: pointer;
@@ -1093,6 +1132,9 @@
     _configEntityChanged() {
       clearTimeout(this._sendTimer);
       this._pending = null;
+      this._sending = null;
+      this._sent = null;
+      this._epoch = (this._epoch || 0) + 1; // a send still waiting its turn is dropped too
       this._drag = null;
       this._holdNow = null;
       this._refocus = null;
@@ -1120,8 +1162,8 @@
       if (!rect.width) return;
       const lo = Number(band.dataset.lo), hi = Number(band.dataset.hi);
       const toTemp = (ev) => lo + Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) * (hi - lo);
-      // Grab the handle pressed, or (tapping the bar) the one nearest the tap.
-      const el = thumb || this._nearest(handles, toTemp(e));
+      // Grab the handle nearest the press (the handles' tap areas can overlap); the pressed one on a tie.
+      const el = this._nearest(thumb ? [thumb, ...handles] : handles, toTemp(e));
       el.classList.add("drag");
       this._startDrag(e, el, el.dataset.side, toTemp);
     }
@@ -1170,7 +1212,8 @@
         this._drag = null;
         clearTimeout(this._sendTimer);
         this._sendTimer = setTimeout(() => this._send(), 300);
-        this._render();
+        if (this._msg) this._toast(this._msg); // a note showing now expires like any other
+        else this._render();
       };
       el.addEventListener("pointermove", move);
       el.addEventListener("pointerup", end);
@@ -1197,6 +1240,7 @@
       if (!this._pending && g.heat === num(a.heat_setpoint) && (a.cooling_enabled === false || g.cool === num(a.cool_setpoint))) return;
       this._pending = { heat: g.heat, cool: g.cool, entity: this._config.entity };
       this._msg = g.note;
+      clearTimeout(this._msgTimer); // an older message's expiry must not wipe this one mid-drag
       this._updateBand();
     }
 
@@ -1386,6 +1430,7 @@
         data.start = a.vacation.start;
       } else if (!Number.isNaN(start.getTime()) && start > Date.now()) data.start = start.toISOString();
       this._closePop();
+      this._dropPending();
       return this._call(DOMAIN, "set_vacation", data);
     }
 
@@ -1394,7 +1439,7 @@
       return `<div class="menu ${narrow ? "narrow" : ""}" role="menu" aria-label="${esc(label)}">${items
         .map((it) => `<button class="mi ${it.on ? "on" : ""} ${it.sep ? "sep" : ""}" role="${it.plain ? "menuitem" : "menuitemradio"}"
             ${it.plain ? "" : `aria-checked="${!!it.on}"`} data-action="${it.action}" data-v="${esc(it.v)}">
-            <ha-icon class="mic" icon="${it.icon}"></ha-icon><span class="ml">${esc(it.label)}</span><span class="me">${it.end || ""}</span>
+            <ha-icon class="mic" icon="${it.icon}"></ha-icon><span class="mt"><span class="ml">${esc(it.label)}</span><span class="me">${it.end || ""}</span></span>
             <ha-icon class="mck" icon="mdi:check"></ha-icon></button>`)
         .join("")}</div>`;
     }
@@ -1534,11 +1579,17 @@
       // value to fit; `cool` above is only a stand-in the guard needs.
       const coolKnown = cooling && num(a.cool_setpoint) !== null;
       const vals = [heat, coolKnown ? cool : null, cur].filter((v) => v !== null);
-      const lo = Math.min(baseLo, ...vals.map((v) => Math.floor(v / tick) * tick));
-      const hi = Math.max(baseHi, ...vals.map((v) => Math.ceil(v / tick) * tick));
+      let lo = Math.min(baseLo, ...vals.map((v) => Math.floor(v / tick) * tick));
+      let hi = Math.max(baseHi, ...vals.map((v) => Math.ceil(v / tick) * tick));
+      // A drag can't leave the scale, so a set point at its end gets one more tick to go on to,
+      // as far as the thermostat allows.
+      const set = unavailable ? [] : [useH ? heat : null, useC && (coolKnown || this._pending) ? cool : null].filter((v) => v !== null);
+      const minT = num(a.min_temp) ?? 40, maxT = num(a.max_temp) ?? 95;
+      if (set.some((v) => v <= lo) && minT < lo) lo = Math.max(minT, lo - tick);
+      if (set.some((v) => v >= hi) && maxT > hi) hi = Math.min(maxT, hi + tick);
       const pct = (t) => Math.max(0, Math.min(100, ((t - lo) / (hi - lo)) * 100));
       let ticks = "";
-      for (let t = lo; t <= hi; t += tick) ticks += `<span class="tick" style="left:${pct(t)}%">${t}°</span>`;
+      for (let t = Math.ceil(lo / tick) * tick; t <= hi; t += tick) ticks += `<span class="tick" style="left:${pct(t)}%">${t}°</span>`;
       const handle = (side, v) =>
         `<div class="thumb ${side}" data-side="${side}" role="slider" tabindex="0" aria-label="${side === "heat" ? "Heat to" : "Cool to"}"
           aria-valuemin="${lo}" aria-valuemax="${hi}" aria-valuenow="${v}" style="left:${pct(v)}%"><span class="tip">${fmtTemp(v)}°</span></div>`;
@@ -1687,7 +1738,7 @@
           <div class="head">
             <button class="icon-btn sched ${weekOpen ? "on" : ""}" data-action="week" title="${weekOpen ? "Hide the week" : "Show the week"}" aria-expanded="${weekOpen}">
               <ha-icon icon="${a.schedule_enabled ? "mdi:calendar-clock" : "mdi:calendar-remove-outline"}"></ha-icon></button>
-            ${this._heading(title, sub ? esc(sub) : "") || "<div></div>"}
+            ${this._heading(title, sub ? esc(sub).replace("auto-switching", `<span style="white-space:nowrap">auto-switching</span>`) : "") || "<div></div>"}
             <button class="icon-btn ${mode === "off" ? "on" : ""}" data-action="power" title="${a.status === "window_open" ? "Close every window before turning on" : mode === "off" ? "Turn on" : "Turn off"}" aria-pressed="${mode === "off"}" ${unavailable || a.status === "window_open" || (mode !== "off" && !(a.hvac_modes || []).includes("off")) ? "disabled" : ""}>
               <ha-icon icon="mdi:power"></ha-icon></button>
           </div>
@@ -1716,9 +1767,16 @@
         case "c-dn": return this._bump("cool", -1);
         case "mode": return this._call("climate", "set_hvac_mode", { hvac_mode: el.dataset.mode });
         case "fan": return this._call("climate", "set_fan_mode", { fan_mode: el.dataset.fan });
-        case "power": return this._call("climate", this.stateObj.state === "off" ? "turn_on" : "turn_off");
-        case "sched": return this._call(DOMAIN, a.schedule_enabled ? "pause_schedule" : "resume_schedule");
-        case "resume": return this._call(DOMAIN, "resume_schedule");
+        case "power":
+          this._dropPending();
+          return this._call("climate", this.stateObj.state === "off" ? "turn_on" : "turn_off");
+        case "sched":
+          if (a.schedule_enabled) return this._sendThenCall("pause_schedule");
+          this._dropPending();
+          return this._call(DOMAIN, "resume_schedule");
+        case "resume":
+          this._dropPending();
+          return this._call(DOMAIN, "resume_schedule");
         case "window-resume": return this._call(DOMAIN, "resume_window_pause");
         case "rt": return this._togglePop(".rtrow", this._runtimePop(a, "totals"));
         case "tstep": {
@@ -1792,14 +1850,15 @@
           return this._vacSave();
         case "vac-cancel":
           this._closePop();
+          this._dropPending();
           return this._call(DOMAIN, "cancel_vacation");
         case "hold-set": {
           const value = el.dataset.v;
           this._closePop();
-          if (value === "pause") this._call(DOMAIN, "pause_schedule");
+          if (value === "pause") this._sendThenCall("pause_schedule");
           // A timed length counts from now, so picking the ticked one again restarts it; the
           // open-ended ones have nothing to restart.
-          else if (value === "120" || value === "240" || value !== this._holdKind(a)) this._call(DOMAIN, "set_hold", { duration: value });
+          else if (value === "120" || value === "240" || value !== this._holdKind(a)) this._sendThenCall("set_hold", { duration: value });
           return undefined;
         }
         default: return undefined;
@@ -1825,8 +1884,9 @@
       this._pausingTick = setInterval(() => {
         const note = this._pausingNote(this.stateObj?.attributes);
         const line = this.shadowRoot?.querySelector(".msg:not(.toast)");
-        if (line && !this._msg && (note || this._pausingShown)) line.textContent = note; // clear it once the wait ends, even under a form
-        this._pausingShown = !!note;
+        // Once the wait ends, clear a countdown left behind (even under a form), but not
+        // whatever else has been drawn on the line since.
+        if (line && !this._msg && (note || line.textContent.startsWith(PAUSING))) line.textContent = note;
       }, 1000);
     }
 
@@ -1842,19 +1902,36 @@
       const win = a?.window;
       if (win?.phase !== "pending" || !win.pause_at || this.stateObj?.state === "off") return "";
       const left = Math.max(0, Math.ceil((new Date(win.pause_at) - Date.now()) / 1000));
-      return `Contact open · pausing in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+      return `${PAUSING}${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
     }
 
     // Schedule status: now → next with progress through the current block, or Hold / Paused.
     _status(a) {
       const hass = this._hass;
-      const range = (heat, cool) => cool === undefined || cool === null ? `${fmtTemp(heat)}°` : `${fmtTemp(heat)}–${fmtTemp(cool)}°`;
+      // This strip is narrow: a time less than 12 hours off needs no weekday.
+      const soon = (iso, later = fmtWhen) => {
+        const ahead = new Date(iso) - Date.now();
+        return ahead >= 0 && ahead < 12 * 3600e3
+          ? new Date(iso).toLocaleTimeString(hass?.locale?.language || undefined, { hour: "numeric", minute: "2-digit", hour12: hour12(hass), ...zone(hass) })
+          : later(hass, iso);
+      };
+      const range = (heat, cool) => cool === undefined || cool === null ? `${fmtTemp(heat)}°` : `<span style="white-space:nowrap">${fmtTemp(heat)}–${fmtTemp(cool)}°</span>`;
       const who = (period) =>
         `<div class="who" style="--bc:${this._labelColor(period.label)}"><span class="sw"></span><span class="lbl" title="${esc(period.label)}">${esc(period.label)}</span></div><div class="rng">${range(period.heat, period.cool)}</div>`;
       const p = a.period || {};
-      // Right column for Hold and Paused: a button showing what Resume returns to.
+      // Right column for Hold and Paused: a button showing what Resume returns to, in the order
+      // the controller decides it: a vacation that has started, Away, an early start, the block.
+      const vac = a.vacation;
+      const named = (name) => `<div class="who"><span class="lbl">${name}</span></div>`;
+      const block = p.label ? who(p) : named("Schedule");
+      const away = a.away && a.presence; // Away's set points aren't published, so just its name
+      const resumeTo = vac && new Date(vac.start) <= Date.now() && new Date(vac.end) > Date.now()
+        ? `${named("Vacation")}<div class="rng">${range(vac.heat, vac.cool)}</div>`
+        : away ? named("Away")
+        : a.early_start && a.next_period ? who(a.next_period)
+        : block;
       const resume = `<button class="resume" data-action="resume" title="Resume the schedule">
-          <span class="cap">Resume</span>${p.label ? who(p) : `<div class="who"><span class="lbl">Schedule</span></div>`}</button>`;
+          <span class="cap">Resume</span>${resumeTo}</button>`;
       const lead = (cap, icon, text) =>
         `<div class="now"><div class="cap">${cap}</div><div class="who"><ha-icon icon="${icon}"></ha-icon><span class="lbl">${text}</span></div></div>`;
 
@@ -1867,7 +1944,6 @@
         return `<div class="bar" style="--bc:${color}"><i style="width:${done.toFixed(1)}%"></i></div>`;
       };
 
-      const vac = a.vacation;
       const win = a.window;
       if (a.status === "window_open" && win) {
         const names = (win.open_contacts || []).map((id) => hass.states[id]?.attributes?.friendly_name || id);
@@ -1878,21 +1954,21 @@
           <div class="next"><div class="cap">Resume</div><div class="who"><span class="lbl">Close all windows</span></div></div></div>`;
       }
       if (a.status === "window_delay" && win) {
-        const untilText = win.resume_at ? `at ${fmtWhen(hass, win.resume_at)}` : "soon";
+        const untilText = win.resume_at ? `at ${soon(win.resume_at)}` : "soon";
         const bar = win.delay_started && win.resume_at ? progress(win.delay_started, win.resume_at, "var(--cs-accent)") : "";
         return `<div class="st follow hold window">
-          ${lead("Airing pause", "mdi:window-closed", "All windows closed")}
+          ${lead("Airing pause", "mdi:window-closed", "Windows closed")}
           <div class="mid"><span>resumes ${esc(untilText)}</span>${bar}</div>
           <button class="resume" data-action="window-resume" title="Resume heating or cooling now">
             <span class="cap">Resume now</span>${p.label ? who(p) : `<div class="who"><span class="lbl">Current plan</span></div>`}</button></div>`;
       }
       if (a.status === "vacation" && vac && !this._pending) {
-        const untilText = `until ${fmtWhenFar(hass, vac.end)}`;
+        const untilText = `until ${soon(vac.end, fmtWhenFar)}`;
         return `<div class="st follow hold vacation">
           ${lead("Vacation", "mdi:bag-suitcase-outline", range(vac.heat, vac.cool))}
           <div class="mid">${untilBtn("vac-menu", untilText, `Vacation ${untilText}. Change`)}${progress(vac.start, vac.end, "var(--cs-warn)")}</div>
           <button class="resume" data-action="vac-cancel" title="End the vacation now">
-            <span class="cap">End</span>${p.label ? who(p) : `<div class="who"><span class="lbl">Schedule</span></div>`}</button></div>`;
+            <span class="cap">End</span>${!a.schedule_enabled ? named("Paused") : away ? named("Away") : block}</button></div>`;
       }
 
       if (["unavailable", "unknown"].includes(this.stateObj.state) && a.schedule_enabled === undefined) {
@@ -1920,7 +1996,7 @@
       }
       this._holdNow = hold; // for the hold-length menu
       if (hold) {
-        const untilText = hold.until ? `until ${fmtWhen(hass, hold.until)}` : "until you resume";
+        const untilText = hold.until ? `until ${soon(hold.until)}` : "until you resume";
         let bar = "";
         if (hold.until && hold.started) {
           const s = new Date(hold.started), e = new Date(hold.until);
@@ -1944,8 +2020,8 @@
       if (a.status === "early" && a.early_start && nxt && a.next_change) {
         // The next block is running already so the room is there when it starts.
         return `<div class="st follow early">
-          <div class="now"><div class="cap">Starting early</div>${who(nxt)}</div>
-          <div class="mid">${untilBtn("plan-menu", `ready by ${fmtWhen(hass, a.next_change)}`, `Ready by ${fmtWhen(hass, a.next_change)}. Vacation or pause`)}
+          <div class="now"><div class="cap">Early start</div>${who(nxt)}</div>
+          <div class="mid">${untilBtn("plan-menu", `ready by ${soon(a.next_change)}`, `Ready by ${soon(a.next_change)}. Vacation or pause`)}
             <div class="bar" style="--bc:${this._labelColor(nxt.label)}"><i style="width:100%"></i></div></div>
           <div class="next"><div class="cap">Instead of</div>${who(p)}</div></div>`;
       }
@@ -1957,7 +2033,7 @@
         const end = new Date(a.next_change);
         pct = Math.max(0, Math.min(100, ((now - start) / Math.max(1, end - start)) * 100));
       }
-      const untilText = a.next_change ? `until ${fmtWhen(hass, a.next_change)}` : "all week";
+      const untilText = a.next_change ? `until ${soon(a.next_change)}` : "all week";
       return `<div class="st follow">
         <div class="now"><div class="cap">Now</div>${who(p)}</div>
         <div class="mid">${untilBtn("plan-menu", untilText, `${untilText}. Vacation or pause`)}
@@ -2098,7 +2174,7 @@
           : `<span class="cmpx">last 7 days<br>${fmtDur(c[main])}${which}</span>`;
       }
       const open = this._pop && this._pop.key === ".rtrow";
-      return `<button class="rtrow ${open ? "open" : ""}" style="grid-template-columns:auto repeat(${kinds.length},auto) auto"
+      return `<button class="rtrow ${open ? "open" : ""}" style="grid-template-columns:auto repeat(${kinds.length},max-content) minmax(0,max-content)"
           data-action="rt" data-pop="1" aria-haspopup="dialog" aria-label="Runtime today: ${esc(kinds.map((kind) => `${RUNTIME_KINDS[kind].label.toLowerCase()} ${fmtDur((rt[kind] || {}).today)}`).join(", "))}. Show more">
         <span class="cap">Today</span>
         ${kinds.map((kind) => value(kind, (rt[kind] || {}).today)).join("")}
@@ -2148,15 +2224,20 @@
 
     _send() {
       const p = this._pending;
-      if (!p) return;
+      if (!p || p === this._sent) return; // nothing waiting, or it's on its way already
       if (p.entity !== this._config.entity) { // set for a thermostat the card no longer shows
         this._pending = null;
         return;
       }
-      const sent = p;
       const now = this.stateObj.attributes;
       const cooling = now.cooling_enabled !== false;
-      if (p.heat === num(now.heat_setpoint) && (!cooling || p.cool === num(now.cool_setpoint))) {
+      // While a send is in flight the attributes are still the old ones: go by what was sent.
+      const base = this._sending ? this._sent || {} : { heat: num(now.heat_setpoint), cool: num(now.cool_setpoint) };
+      if (p.heat === base.heat && (!cooling || p.cool === base.cool)) {
+        if (this._sending) {
+          this._pending = base; // already on its way; cleared when that send finishes
+          return;
+        }
         // Ended where it started (dragged back, or + then -): nothing to send, no hold.
         this._pending = null;
         this._msg = "";
@@ -2164,17 +2245,44 @@
         return;
       }
       const mode = this.stateObj.state;
-      let call;
-      if (!cooling) call = this._call(DOMAIN, "set_hold", { heat: p.heat });
-      else if (mode === "heat_cool") call = this._call("climate", "set_temperature", { target_temp_low: p.heat, target_temp_high: p.cool });
-      else if (mode === "heat") call = this._call("climate", "set_temperature", { temperature: p.heat });
-      else if (mode === "cool") call = this._call("climate", "set_temperature", { temperature: p.cool });
-      else call = this._call(DOMAIN, "set_hold", { heat: p.heat, cool: p.cool });
-      // Taps made while this was in flight are a newer _pending; they get their own send.
-      call.finally(() => {
-        if (this._pending === sent) this._pending = null;
+      const epoch = this._epoch;
+      const call = () => {
+        if (epoch !== this._epoch) return false; // replaced by another action while it waited
+        if (!cooling) return this._call(DOMAIN, "set_hold", { heat: p.heat });
+        if (mode === "heat_cool") return this._call("climate", "set_temperature", { target_temp_low: p.heat, target_temp_high: p.cool });
+        if (mode === "heat") return this._call("climate", "set_temperature", { temperature: p.heat });
+        if (mode === "cool") return this._call("climate", "set_temperature", { temperature: p.cool });
+        return this._call(DOMAIN, "set_hold", { heat: p.heat, cool: p.cool });
+      };
+      this._sent = p;
+      // Taps made while this is in flight are a newer _pending; they get their own send, after
+      // this one so the two arrive in order.
+      const done = (this._sending ? this._sending.then(call) : call()).finally(() => {
+        if (this._pending === p) this._pending = null;
+        if (this._sending === done) this._sending = null;
         this._render();
       });
+      this._sending = done;
+    }
+
+    // For an action that replaces the plan: a set point change still waiting would undo it.
+    _dropPending() {
+      if (!this._pending) return;
+      clearTimeout(this._sendTimer);
+      this._epoch = (this._epoch || 0) + 1;
+      this._sent = null;
+      this._pending = null;
+      this._render();
+    }
+
+    // For pause and hold lengths, which keep the new set points: send a waiting change and let
+    // it finish before making the call.
+    _sendThenCall(service, data = {}) {
+      const entity = this._config.entity; // the card may be pointed elsewhere while we wait
+      clearTimeout(this._sendTimer);
+      this._send();
+      const call = () => this._call(DOMAIN, service, { entity_id: entity, ...data });
+      return this._sending ? this._sending.then(call) : call();
     }
   }
 
@@ -2234,7 +2342,7 @@
     }
     .blk .t ha-icon { display: inline-flex; vertical-align: -0.18em; margin-left: 0.3em; --mdc-icon-size: 1.1em; }
     .blk .t ha-icon + ha-icon { margin-left: 0.15em; }
-    .blk .n { color: var(--cs-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+    .blk .n { color: color-mix(in srgb, var(--cs-muted) 60%, var(--cs-text)); font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
     /* Text sits above the current-time line, with a halo in the block's own colour so the line
        doesn't run through the letters. */
     .blk { --blkbg: color-mix(in srgb, var(--bc) 28%, var(--cs-bg)); container-type: inline-size; }
@@ -2260,7 +2368,7 @@
       border-radius: 4px; background: var(--cs-bg); border: 1.5px solid var(--cs-text); cursor: ew-resize; touch-action: none;
       box-shadow: 0 1px 3px rgba(0,0,0,.35); transition: transform .12s;
     }
-    .grip::before { content: ""; position: absolute; inset: -6px -10px; } /* bigger touch target */
+    .grip::before { content: ""; position: absolute; inset: -6px -17px; } /* bigger touch target */
     .grip:hover, .grip.drag { transform: scaleX(1.25); background: var(--cs-accent); border-color: var(--cs-accent); }
     .dragtime {
       position: absolute; z-index: 7; transform: translateX(-50%); padding: 1px 8px; border-radius: 99px; pointer-events: none;
@@ -2332,6 +2440,28 @@
     .savebar.dirty { background: color-mix(in srgb, var(--cs-accent) 12%, var(--cs-bg)); }
     .savebar .state { font-size: var(--ha-font-size-m, 14px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .savebar .state.toast { color: var(--cs-accent-ink); }
+    .ehead .when { white-space: nowrap; }
+    @container (max-width: 400px) { .wide { display: none; } .ehead .when { display: block; } }
+    /* Phone width: room between the number and its buttons, and nothing in the header or save bar cut off. */
+    @container (max-width: 400px) {
+      .fields { column-gap: 10px; }
+      .temp { grid-template-columns: 32px minmax(0, 1fr) 32px; grid-template-rows: auto 32px; padding: 10px 5px; }
+      .temp .sbtn { width: 32px; height: 32px; }
+      .temp .lab { padding: 0 5px; }
+      .temp .v { font-size: 21px; }
+      .ehead { gap: 8px; min-height: 40px; }
+      .ehead .title { white-space: normal; font-size: var(--ha-font-size-m, 14px); line-height: 1.35; }
+      .ehead .actions .btn { padding: 0 10px; }
+      .savebar { grid-template-columns: minmax(0, 1fr); padding-left: 8px; }
+      .savebar .state { white-space: normal; padding-left: 4px; }
+      .savebar .actions { justify-content: flex-end; }
+    }
+    /* The narrowest cards: "21.5°" still has to fit between its buttons. */
+    @container (max-width: 300px) {
+      .editor { padding: 14px 10px; }
+      .fields { column-gap: 8px; }
+      .temp .v { font-size: 18px; }
+    }
   `;
 
   class ComfortScheduleCard extends ComfortBase {
@@ -2439,11 +2569,16 @@
     // Snaps to 5 minutes; midnight edges don't move. Blocks resize live and the result goes
     // into the unsaved draft on release (so Cancel still undoes it).
     _gripDown(e) {
-      const grip = e.target.closest(".grip");
+      let grip = e.target.closest(".grip");
       if (!grip || !this._sel || e.button > 0) return;
       e.preventDefault();
       e.stopPropagation();
       const bar = grip.closest(".bar");
+      // The two grips' tap areas overlap on a short block: take the nearer one.
+      const off = (g) => e.clientX - (g.getBoundingClientRect().left + g.getBoundingClientRect().width / 2);
+      grip = [grip, ...bar.querySelectorAll(".grip")].sort((m, n) => Math.abs(off(m)) - Math.abs(off(n)))[0];
+      const offset = off(grip);
+      let moved = false;
       const grid = this.shadowRoot.querySelector(".grid");
       const pill = this.shadowRoot.querySelector(".dragtime");
       if (this._unavailable()) return;
@@ -2475,8 +2610,13 @@
       this._gripping = true;
       grip.classList.add("drag");
       try { grip.setPointerCapture(e.pointerId); } catch (_err) { /* moves still arrive */ }
-      const move = (ev) => { value = toMin(ev.clientX); show(); };
-      const end = () => {
+      const move = (ev) => {
+        if (!moved && Math.abs(ev.clientX - e.clientX) < 4) return; // a finger's wobble isn't a drag
+        moved = true;
+        value = toMin(ev.clientX - offset);
+        show();
+      };
+      const end = (ev) => {
         grip.removeEventListener("pointermove", move);
         grip.removeEventListener("pointerup", end);
         grip.removeEventListener("pointercancel", end);
@@ -2485,6 +2625,12 @@
           const d = this._sel.d;
           this._edit((w) => { w[d][b].start = value; }, `Moved to ${fmtMinutes(this._hass, value)}`);
         } else {
+          // A tap beside the grip was meant for the block there.
+          const under = !moved && ev.type === "pointerup" && Math.abs(offset) > 6 && [...bar.querySelectorAll(".blk")].find((x) => {
+            const r = x.getBoundingClientRect();
+            return e.clientX >= r.left && e.clientX <= r.right;
+          });
+          if (under) this._sel = { d: this._sel.d, i: Number(under.dataset.i) };
           this._render();
         }
       };
@@ -2689,12 +2835,12 @@
       const heatIdle = runs === "cool" || runs === "off";
       const coolIdle = runs === "heat" || runs === "off";
       const idleHint = (side) => (runs === "off" ? "If turned on"
-        : inh ? (inh.from ? `${MODE_LABELS[runs]} from ${inh.from.label}` : `Mode now: ${MODE_LABELS[runs]}`)
+        : inh ? (inh.from ? `${MODE_LABELS[runs]} from ${esc(inh.from.label)}` : `Mode now: ${MODE_LABELS[runs]}`)
         : `If set to ${side}`);
 
       const editor = `<fieldset class="ro" style="border:0;margin:0;padding:0;min-width:0" ${offline ? "disabled" : ""}><div class="editor">
         <div class="ehead">
-          <div class="title"><span class="swatch" style="--bc:${this._labelColor(p.label)}"></span>${DAYS[d]} · ${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</div>
+          <div class="title"><span class="swatch" style="--bc:${this._labelColor(p.label)}"></span>${DAYS[d]}<span class="wide"> · </span><span class="when">${esc(fmtMinutes(hass, p.start))} – ${esc(fmtMinutes(hass, end))}</span></div>
           <div class="actions">
             <button class="btn" data-action="split" ${end - p.start < STEP_MIN * 2 ? "disabled" : ""}>Split</button>
             <button class="btn" data-action="delete" ${day.length < 2 ? "disabled" : ""}>Delete</button>
@@ -2748,7 +2894,7 @@
       </div></fieldset>`;
 
       const nxt = a.next_period
-        ? `Next change ${esc(fmtWhen(hass, a.next_change))} → ${esc(a.next_period.label)} ${fmtTemp(a.next_period.heat)}${cooling ? `–${fmtTemp(a.next_period.cool)}` : ""}°`
+        ? `Next<span class="wide"> change</span> ${esc(fmtWhen(hass, a.next_change))} → ${esc(a.next_period.label)} ${fmtTemp(a.next_period.heat)}${cooling ? `–${fmtTemp(a.next_period.cool)}` : ""}°`
         : a.schedule_enabled ? "&nbsp;" : "Schedule paused";
 
       // Shown while editing; stays the same size whether or not anything has changed.
@@ -2982,7 +3128,7 @@
     }
     .hs.bad { --sc: var(--cs-bad); }
     .hs.notice { --sc: var(--cs-warn); }
-    .hs .lead { display: flex; align-items: center; gap: 6px; color: color-mix(in srgb, var(--sc) var(--cs-ink), var(--cs-text)); font-weight: var(--ha-font-weight-medium, 500); --mdc-icon-size: 20px; white-space: nowrap; }
+    .hs .lead { display: flex; align-items: center; gap: 6px; color: color-mix(in srgb, var(--sc) calc(var(--cs-ink) * .7), var(--cs-text)); font-weight: var(--ha-font-weight-medium, 500); --mdc-icon-size: 20px; white-space: nowrap; }
     .hs .what { min-width: 0; font-size: var(--ha-font-size-m, 14px); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
     .hs .lim { font-size: var(--ha-font-size-s, 12px); color: var(--cs-muted); white-space: nowrap; }
     /* On a narrow card the limit moves under the run summary, and the summary wraps instead of being cut off. */
@@ -3669,7 +3815,8 @@
     .sum .big small { font-size: 12px; color: var(--cs-muted); margin-left: 6px; }
     .sum dl { margin: 0; display: grid; grid-template-columns: auto auto; gap: 3px 12px; font-size: var(--ha-font-size-s, 12px); }
     .sum dt { color: var(--cs-muted); }
-    .sum dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+    .sum dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    @container (max-width: 400px) { .sum dl { column-gap: 6px; } }
     svg { width: 100%; height: auto; display: block; }
     svg text { fill: var(--cs-muted); font-size: 11px; font-family: inherit; }
     .hit { outline: none; }
@@ -3682,6 +3829,10 @@
     .cmp .cl div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .cmp .it { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
     .cmp .it i { width: 8px; height: 8px; border-radius: 2px; }
+    /* Phone width with both kinds: the caption gets its own line, the numbers go below it. */
+    @container (max-width: 400px) {
+      .cmp.two .cl { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 12px; }
+    }
   `;
 
   const RUNTIME_KINDS = {
@@ -3865,7 +4016,7 @@
       const values = kinds
         .map((kind) => `<span class="it"><i style="background:${RUNTIME_KINDS[kind].color}"></i>${fmtDur(c[kind])} ${change(c[kind], c[`prev_${kind}`])}</span>`)
         .join("");
-      return `<div class="cmp" style="grid-template-columns:minmax(0,1fr) repeat(${kinds.length},auto)" title="${esc(prev)}">
+      return `<div class="cmp ${kinds.length > 1 ? "two" : ""}" style="grid-template-columns:minmax(0,1fr) repeat(${kinds.length},auto)" title="${esc(prev)}">
         <div class="cl"><div>${lead}</div><div class="muted">${vs}</div></div>${values}</div>${this._extra(c, complete)}`;
     }
 
@@ -3986,7 +4137,7 @@
           .map((kind) => this._sum(kind, rt[kind], c.totals === "compact"))
           .join("")}</div>`;
       const heading = this._heading(c.title || "HVAC runtime", esc(sub));
-      const legend = showChart && !c.hide_legend
+      const legend = showChart && !c.hide_legend && kinds.length > 1 // (one colour needs no key)
         ? `<div class="legend">${kinds.map((kind) => `<span><i style="background:${RUNTIME_KINDS[kind].color}"></i>${RUNTIME_KINDS[kind].label}</span>`).join("")}</div>`
         : "";
       this._paint(

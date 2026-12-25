@@ -1,7 +1,7 @@
 # Packet 21: One "applied through" bookkeeping for block mode/fan; presence-wait exit; vacation postponed
 
 Rating: Judgment (design given). Findings: P3C-1, P3C-2, P3C-5, P3C-6, P3C-9 (Medium), P3C-3, P3C-4, P3C-7 (Low), all verified CONFIRMED. P3C-10 is NOT in scope (won't fix: README presents a hold's end as fixed; logged). Runner: Sonnet, high.
-Files: controller.py, tools/emu_test.py, README.md (line ~208 wording). Verifier sequences (port each into emu checks, FAIL before / pass after): C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p3\vc\vc.py; finder repros ...\scratchpad\p3c\r1-r4.py.
+Files: controller.py, tools/emu_test.py, README.md (line ~208 wording). Verifier sequences (port each into emu checks, FAIL before / pass after): scratchpad\p3\vc\vc.py; finder repros ...\scratchpad\p3c\r1-r4.py.
 
 ## Problem (shared root cause)
 "What has been applied" is a weekly slot (_applied_key = (day, index, start)) compared by settings equality (_applied_block_running has no adjacency check: P3C-6); "what to apply" is only the running block (a mode set by an earlier block skipped during downtime/unavailable/Away is lost: P3C-1); _on_timer uses a second, separately kept _period_key that goes stale across same-settings midnight continuations (P3C-5); a schedule edit to the running block's mode/fan while entry is deferred is never applied (P3C-4); the v1.5.1 upgrade start marks the block applied even while deferred (P3C-3).

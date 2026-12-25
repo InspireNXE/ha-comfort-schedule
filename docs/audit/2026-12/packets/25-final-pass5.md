@@ -2,7 +2,7 @@
 
 Rating: Judgment (design validated in memory by the verifier). Findings: P5A-1, P5A-2, P5A-4 (Medium), P5A-3, P5A-5, P5A-6, P5A-7, P5B-1, P5B-2 (Low); all CONFIRMED. Runner: Sonnet, high.
 Files: controller.py, frontend/comfort-schedule-cards.js (item 6 only), tools/emu_test.py, README if wording changes.
-The verifier wrote and validated exact patches: C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p5\v\patches.py (apply the same changes in the repo, adapting line positions), repros C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p5\v\a.py, C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p5\v\b.py, loader C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p5\v\harness.py. Port the repros into emu checks (FAIL before, pass after).
+The verifier wrote and validated exact patches: scratchpad\p5\v\patches.py (apply the same changes in the repo, adapting line positions), repros scratchpad\p5\v\a.py, scratchpad\p5\v\b.py, loader scratchpad\p5\v\harness.py. Port the repros into emu checks (FAIL before, pass after).
 
 ## Items
 1. One rule for followers when the main returns (P5A-1, -2, -4, -6): followers go to the mode the main is actually in after everything owed is applied, never a remembered one; Off always re-asserts followers Off; a non-Off mode is followed (like a wall change) only if it differs from the mode last seen; the same mode leaves followers alone.

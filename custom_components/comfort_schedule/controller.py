@@ -88,6 +88,10 @@ from .const import (
     CONF_PRESENCE,
     CONF_SUGGESTIONS,
     CONF_TREND_DROP,
+    CONF_UNIT,
+    DATA_UNIT_CHANGED,
+    TEMPERATURE_UNITS,
+    UNIT_WAIT,
     CONF_WRONG_WAY,
     CONF_WINDOWS,
     CONF_WINDOW_DELAY,
@@ -129,6 +133,7 @@ from .schedule import (
     Period,
     Week,
     active_period,
+    convert_degrees,
     default_week,
     guard,
     next_change,
@@ -160,7 +165,8 @@ def _rounded(reported: Any, sent: float, state: State, unit: str) -> bool:
     """True if `reported` is `sent` as the thermostat stored it.
 
     Rounded to its step (less than one step off: 68.5 shows as 69), or, in °F, kept in half
-    degrees Celsius the way many heat pumps keep it: 71 is stored as 21.5 °C and shows as 70.5.
+    degrees Celsius the way many heat pumps keep it (71 is stored as 21.5 °C and shows as 70.5)
+    or in whole ones (71 is stored as 22 °C and shows as 72).
     """
     step = _as_float(state.attributes.get(ATTR_TARGET_TEMP_STEP)) or 1.0
     value = _as_float(reported)
@@ -170,8 +176,11 @@ def _rounded(reported: Any, sent: float, state: State, unit: str) -> bool:
         return True
     if unit != UnitOfTemperature.FAHRENHEIT:
         return False
-    stored = round((sent - 32) / 1.8 * 2) / 2
-    return _same(value, round((stored * 1.8 + 32) / step) * step)
+    celsius = (sent - 32) / 1.8
+    return any(
+        _same(value, round((stored * 1.8 + 32) / step) * step)
+        for stored in (round(celsius * 2) / 2, round(celsius))
+    )
 
 
 def _same(a: Any, b: Any) -> bool:
@@ -218,6 +227,134 @@ def sync_source_entity(hass: HomeAssistant, entry: ConfigEntry) -> None:
         hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_CLIMATE_REGISTRY_ID: current.id})
 
 
+# ---------------------------------------------------------------------------- a changed unit system
+#
+# The options (in entry.data) and the store each record their own unit, so each is converted
+# exactly once, however a restart falls between them.
+
+# Options that are a temperature: {option: {unit: (min, max, step)}}; None keeps the thermostat's own range.
+_TEMPERATURE_OPTIONS: dict[str, dict[str, tuple[float | None, float | None, float]]] = {
+    CONF_OFF_FALLBACK: {"°C": (None, None, 0.5), "°F": (None, None, 1.0)},
+    CONF_AWAY_HEAT: {"°C": (5, 35, 0.5), "°F": (40, 95, 1.0)},
+    CONF_AWAY_COOL: {"°C": (5, 35, 0.5), "°F": (40, 95, 1.0)},
+    CONF_COLD_SNAP_BELOW: {"°C": (-40, 50, 1.0), "°F": (-40, 50, 1.0)},
+    CONF_DEGREE_DAY_BASE: {"°C": (5, 25, 0.5), "°F": (40, 80, 1.0)},
+}
+# Options that are a difference between two temperatures.
+_DIFFERENCE_OPTIONS: dict[str, dict[str, tuple[float, float, float]]] = {
+    CONF_DEADBAND: {"°C": (0.5, 10, 0.5), "°F": (0.5, 10, 1.0)},
+    CONF_MIN_PROGRESS: {"°C": (0.2, 5, 0.1), "°F": (0.2, 5, 0.1)},
+    CONF_WRONG_WAY: {"°C": (0.2, 5, 0.1), "°F": (0.2, 5, 0.1)},
+    CONF_CHANGEOVER_MARGIN: {"°C": (0, 5, 0.5), "°F": (0, 5, 0.5)},
+    CONF_SIMILAR_WEATHER: {"°C": (1, 15, 0.5), "°F": (2, 30, 1.0)},
+    CONF_COLD_SNAP_SETBACK: {"°C": (0, 15, 0.5), "°F": (0, 15, 0.5)},
+}
+_OFFSET_RANGE = {"°C": (-5, 5, 0.5), "°F": (-10, 10, 0.5)}
+
+
+def _convert_option(value: Any, unit: str, limits: tuple[float | None, float | None, float], difference: bool) -> Any:
+    low, high, step = limits
+    new = convert_degrees(value, unit, difference=difference, step=step)
+    if new is value:
+        return value
+    if low is not None:
+        new = max(low, new)
+    return new if high is None else min(high, new)
+
+
+def _convert_options(options: dict[str, Any], unit: str) -> dict[str, Any]:
+    out = dict(options)
+    for table, difference in ((_TEMPERATURE_OPTIONS, False), (_DIFFERENCE_OPTIONS, True)):
+        for key, limits in table.items():
+            if out.get(key) is not None:
+                out[key] = _convert_option(out[key], unit, limits[unit], difference)
+    if isinstance(offsets := out.get(CONF_FOLLOWER_OFFSETS), dict):
+        out[CONF_FOLLOWER_OFFSETS] = {
+            entity_id: _convert_option(value, unit, _OFFSET_RANGE[unit], True) for entity_id, value in offsets.items()
+        }
+    return out
+
+
+def _convert_points(item: Any, unit: str) -> Any:
+    """A saved dict with its heat and cool set points in `unit`."""
+    if not isinstance(item, dict):
+        return item
+    return {**item, **{key: convert_degrees(item[key], unit) for key in ("heat", "cool") if key in item}}
+
+
+def _convert_week(week: Any, unit: str) -> Any:
+    if not isinstance(week, list):
+        return week
+    return [[_convert_points(p, unit) for p in day] if isinstance(day, list) else day for day in week]
+
+
+def _convert_saved(data: dict[str, Any], unit: str) -> dict[str, Any]:
+    """Every set point in the main store, in `unit`."""
+    out = dict(data)
+    if "schedule" in out:
+        out["schedule"] = _convert_week(out["schedule"], unit)
+    for key in ("hold", "vacation", "window_restore"):
+        if key in out:
+            out[key] = _convert_points(out[key], unit)
+    if isinstance(vac := out.get("vacation"), dict) and isinstance(vac.get("before"), list):
+        vac["before"] = [convert_degrees(value, unit) for value in vac["before"]]
+    return out
+
+
+def _witness_unit(learned: Any, runtime: Any, current: str) -> str:
+    """The unit of data saved without one (v1.6.0 and older), going by what the other stores say.
+
+    Either of them in the current unit means no change: one can lag behind the other.
+    """
+    units = {d.get(CONF_UNIT) for d in (learned, runtime) if isinstance(d, dict)} & set(TEMPERATURE_UNITS)
+    return current if not units or current in units else units.pop()
+
+
+def _only_fits(week: Any, unit: str) -> bool:
+    """True if every set point in `week` can be a `unit` one and none the other: °F ones are 40 and up, °C ones 35 and down."""
+    values = [
+        value
+        for day in (week if isinstance(week, list) else []) if isinstance(day, list)
+        for period in day if isinstance(period, dict)
+        for key in ("heat", "cool") if (value := _as_float(period.get(key))) is not None
+    ]
+    return bool(values) and all(v <= 35 if unit == UnitOfTemperature.CELSIUS else v >= 40 for v in values)
+
+
+def _unmarked_unit(week: Any, learned: Any, runtime: Any, current: str) -> str:
+    """The unit of a saved week with none recorded: the witnesses', unless its numbers can only be the current one.
+
+    Then it was entered again after the change (or clamped by it, which can't be undone): converting would ruin it.
+    """
+    unit = _witness_unit(learned, runtime, current)
+    return current if unit != current and _only_fits(week, current) else unit
+
+
+async def async_convert_units(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """At setup: convert the options if the unit system changed since they were saved, and record the unit."""
+    unit = hass.config.units.temperature_unit
+    saved = entry.data.get(CONF_UNIT)
+    if saved == unit:
+        return
+    if saved not in TEMPERATURE_UNITS:
+        key = f"{DOMAIN}.{entry.entry_id}"
+        data, learned, runtime = [
+            await Store(hass, STORAGE_VERSION, f"{key}{suffix}").async_load() for suffix in ("", ".learning", ".runtime")
+        ]
+        saved = (data or {}).get(CONF_UNIT)
+        if saved not in TEMPERATURE_UNITS:
+            week = (data or {}).get("schedule") or entry.data.get(CONF_INITIAL_SCHEDULE)
+            saved = _unmarked_unit(week, learned, runtime, unit)
+    data = {**entry.data, CONF_UNIT: unit}
+    options = dict(entry.options)
+    if saved != unit:
+        options = _convert_options(options, unit)
+        if CONF_INITIAL_SCHEDULE in data:  # not in storage yet
+            data[CONF_INITIAL_SCHEDULE] = _convert_week(data[CONF_INITIAL_SCHEDULE], unit)
+    # One update: the options and the unit they're in can't be saved apart.
+    hass.config_entries.async_update_entry(entry, data=data, options=options)
+
+
 @dataclass
 class Hold:
     """A manual override of the schedule."""
@@ -243,6 +380,8 @@ class ComfortController:
         self.hass = hass
         self.entry = entry
         self.source: str = entry.data[CONF_CLIMATE]
+        # The unit changed under a running entry: states from before then are still in the old one.
+        self._unit_changed: datetime | None = hass.data.get(DATA_UNIT_CHANGED, {}).get(entry.entry_id)
         self.climate_entity_id: str | None = None  # set by our climate entity
         self.week: Week = []
         self.schedule_enabled = True
@@ -291,6 +430,10 @@ class ComfortController:
         self.write_log: deque[dict[str, Any]] = deque(maxlen=25)
         # Followers: what we last sent each one, and how many times in a row.
         self._follower_sent: dict[str, tuple[dict[str, Any], int, dict[str, Any]]] = {}
+        # When that went out, and what each reported in answer (see _note_answer).
+        self._follower_echo: dict[str, tuple[datetime, dict[str, Any]]] = {}
+        # A mode change whose call raised: the followers get it if the main reports it after all.
+        self._followers_late: tuple[str, set[str] | None, datetime] | None = None
         # The Off fallback last sent to a follower without Off, and what it reported then: not sent twice.
         self._follower_off_sent: dict[str, tuple[float, Any]] = {}
         self._away_unsub: CALLBACK_TYPE | None = None
@@ -304,10 +447,18 @@ class ComfortController:
         self._window_pause_at: datetime | None = None
         self._window_restore: dict[str, Any] | None = None
         self._window_resuming = False  # the restore after a pause is going out (not stored)
+        # The restore after a pause failed and is still owed, and when it was last tried. (Not stored: the
+        # saved phase and restore make a restart try it again.)
+        self._window_owed = False
+        # Followers that were unavailable for a mode or Off: they get the current one when back.
+        self._follower_owed: set[str] = set()
+        self._window_tried: datetime | None = None
         self._window_timer_unsub: CALLBACK_TYPE | None = None
         # One delayed save at a time: asking again would keep pushing the write back.
         self._runtime_pending = False
         self._learn_pending = False
+        # Set by async_stop: a delayed save from then on would land after a reload or removal.
+        self._stopped = False
 
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}"
@@ -325,6 +476,8 @@ class ComfortController:
         self._unsubs: list[CALLBACK_TYPE] = []
         self._timer_unsub: CALLBACK_TYPE | None = None
         self._expected: dict[str, float] = {}
+        # What the thermostat reported in answer to that write: a rounded value of ours only counts as this.
+        self._echo: dict[str, Any] = {}
         # Recent writes (time, sent, values before): a late report of any of them is ours, not the wall's.
         self._recent_writes: list[tuple[datetime, dict[str, float], dict[str, Any]]] = []
         self._write_requests = 0
@@ -341,6 +494,8 @@ class ComfortController:
         self._presence_pending_since: datetime | None = None
         self._mode_target: str | None = None
         self._mode_write: datetime | None = None
+        # A mode change whose call raised and was rolled back: the thermostat may still report it.
+        self._mode_late: dict[str, Any] | None = None
         # One correction per continuous Cool/Heat-Cool episode in heat-only mode.
         # Some devices ignore mode writes; do not retry on each attribute update.
         self._heat_only_correction_attempted = False
@@ -354,6 +509,13 @@ class ComfortController:
         # couldn't be applied yet).
         self._reapply_base = None
         self._reapply: tuple[str | None, str | None] | None = None  # (mode, fan) owed from the running block
+        # A block's mode / fan write that failed (what failed, to retry it and warn once), the pair going
+        # out right now, and when it was last tried.
+        self._block_failed: tuple[str | None, str | None] | None = None
+        self._block_writing: tuple[str | None, str | None] | None = None
+        self._block_seq = 0
+        self._block_tried: datetime | None = None
+        self._picking = 0  # a mode or fan the user chose is going out: no retry of a block's meanwhile
         self._legacy_applied: tuple[int, int, int] | None = None  # (weekday, index, start) stored by the version before
         self._presence_timer_unsub: CALLBACK_TYPE | None = None
         # The set points to put back after a vacation that ended with the schedule paused, until written.
@@ -416,7 +578,12 @@ class ComfortController:
 
     @property
     def off_available(self) -> bool:
-        return self.native_off() or self.off_fallback_temperature is not None
+        return self.native_off() or self._fallback_possible()
+
+    def _fallback_possible(self) -> bool:
+        """The Off fallback holds the thermostat in Heat: not for one known to have no Heat."""
+        modes = self._source_modes()
+        return self.off_fallback_temperature is not None and (not modes or HVACMode.HEAT in modes)
 
     @property
     def hold_default(self) -> str:
@@ -675,16 +842,32 @@ class ComfortController:
             return saved
         return self.last_active_mode
 
+    def _stale(self, state: State | None) -> bool:
+        """This state is from before a live unit change: its temperatures are in the old unit."""
+        return state is not None and self._unit_changed is not None and state.last_reported <= self._unit_changed
+
+    @property
+    def temperatures_stale(self) -> bool:
+        """The thermostat hasn't reported since a live unit change: its temperatures are in the old unit."""
+        return self._stale(self.source_state())
+
+    def _unit_waiting(self) -> bool:
+        """Holding writes for the thermostat's first report in the new unit (not for good: it may never send one)."""
+        return self._stale(self.source_state()) and dt_util.utcnow() - self._unit_changed < UNIT_WAIT
+
     def _limits_known(self) -> bool:
         state = self.source_state()
         return (
             state is not None
+            and not self._stale(state)
             and _as_float(state.attributes.get(ATTR_MIN_TEMP)) is not None
             and _as_float(state.attributes.get(ATTR_MAX_TEMP)) is not None
         )
 
     def limits(self) -> tuple[float, float]:
         state = self.source_state()
+        if self._stale(state):
+            state = None
         low = _as_float(state.attributes.get(ATTR_MIN_TEMP)) if state else None
         high = _as_float(state.attributes.get(ATTR_MAX_TEMP)) if state else None
         fallback_low, fallback_high, *_ = unit_defaults(self.hass.config.units.temperature_unit)
@@ -694,11 +877,22 @@ class ComfortController:
 
     async def async_load(self) -> None:
         """Load the saved schedule/hold, or seed it from the config entry."""
-        self.runtime.load(await self._runtime_store.async_load())
+        runtime = await self._runtime_store.async_load()
+        self.runtime.load(runtime)
         learned = await self._learn_store.async_load() or {}
         self.learning.load(learned.get("samples"), learned.get("unit"))
-        self.suggestions.load(learned.get("suggestions"))
+        suggestions = learned.get("suggestions")
+        if learned.get("unit") in TEMPERATURE_UNITS and learned["unit"] != self.learning.unit:
+            # The change log holds set points in the old unit: start it again.
+            suggestions = {**(suggestions or {}), "log": []}
+        self.suggestions.load(suggestions)
         data = await self._store.async_load() or {}
+        saved_unit = data.get(CONF_UNIT)
+        if saved_unit not in TEMPERATURE_UNITS:
+            week = data.get("schedule") or self.entry.data.get(CONF_INITIAL_SCHEDULE)
+            saved_unit = _unmarked_unit(week, learned, runtime, self.learning.unit)
+        if saved_unit != self.learning.unit:
+            data = _convert_saved(data, self.learning.unit)
         if self.entry.data.get(CONF_SOURCE_CHANGED):
             # Reconfigured onto another thermostat: what was learned about the old one doesn't carry over.
             for key in ("last_active_mode", "emulate_heat_cool", "range_seen", "virtual_off", "last_seen_mode"):
@@ -734,8 +928,8 @@ class ComfortController:
         self.emulating = bool(data.get("emulate_heat_cool", False))
         self._range_seen = data.get("range_seen") is True
         self.virtual_off = bool(data.get("virtual_off", False))
-        if self.virtual_off and (self.native_off() or self.off_fallback_temperature is None):
-            # Native Off does not need emulation; a removed fallback cannot sustain it.
+        if self.virtual_off and (self.native_off() or not self._fallback_possible()):
+            # Native Off does not need emulation; a removed fallback (or no Heat) cannot sustain it.
             self.virtual_off = False
         colors = data.get("label_colors") or {}
         self.label_colors = {
@@ -833,8 +1027,11 @@ class ComfortController:
         )
         restore = data.get("window_restore")
         self._window_restore = restore if isinstance(restore, dict) else None
+        owed_followers = data.get("followers_owed")
+        if isinstance(owed_followers, list):
+            self._follower_owed = {e for e in self.followers if e in owed_followers}
 
-        if changed or not data.get("schedule"):
+        if changed or not data.get("schedule") or data.get(CONF_UNIT) != self.learning.unit:
             self._save()
         if CONF_INITIAL_SCHEDULE in self.entry.data:
             # The seed now lives in storage; keep the config entry small.
@@ -955,29 +1152,40 @@ class ComfortController:
                 self._last_seen_mode = self.proxy_mode()
         if self._limits_pending and self._limits_known():
             self._apply_limits()
-        self.health.async_start(state)
+        self.health.async_start(None if self._stale(state) else state)
         if self._applied_through is None:
             self._migrate_applied()
             self._save()
-        if (before := self._vacation_ended_before) is not None:
-            self._vacation_ended_before = None
+        before, self._vacation_ended_before = self._vacation_ended_before, None
+        if self.window_suppressed:
+            # Paused since before the restart: in place before the windows can resume it.
             self._restore_after_vacation(before)
+            before = None
         self._reschedule()
         self._update_windows(starting=True)
+        # After the windows: a pause that begins now takes these as what to come back to.
+        self._restore_after_vacation(before)
         # A block that began while we were down (or the thermostat was unreachable) isn't applied yet.
         self._sync_block(quiet=True)
+        if self._follower_owed:
+            self.hass.async_create_task(self._async_followers_owed(), f"{DOMAIN} follower modes")
         self._request_write()
 
     @callback
-    def _core_config_updated(self, _event: Event) -> None:
+    def _core_config_updated(self, event: Event) -> None:
         """A changed temperature unit reloads the entry: unload saves in the old unit, load converts once."""
         if self.hass.config.units.temperature_unit != self.learning.unit:
+            self.hass.data.setdefault(DATA_UNIT_CHANGED, {})[self.entry.entry_id] = event.time_fired
+            # Until the reload, nothing here may act: the set points are still in the old unit.
+            self.async_stop()
             self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
 
     @callback
     def async_stop(self) -> None:
         # Saving happens in async_save_now (awaited by async_unload_entry): a save scheduled
-        # here would land on this Store after a reload or removal has moved on.
+        # here, or by a slow call finishing later, would land on this Store after a reload or
+        # removal has moved on.
+        self._stopped = True
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -995,7 +1203,8 @@ class ComfortController:
         self._writer.async_shutdown()
 
     def _save(self) -> None:
-        self._store.async_delay_save(self._data_to_save, 1)
+        if not self._stopped:
+            self._store.async_delay_save(self._data_to_save, 1)
 
     async def async_save_now(self) -> None:
         """Persist controller state before a reload can construct its replacement."""
@@ -1028,6 +1237,7 @@ class ComfortController:
         # for another restart. A wait that never ends mustn't keep a stale Away.
         pending_fresh = self._presence_pending_fresh()
         return {
+            CONF_UNIT: self.learning.unit,  # (the unit these were set in, not one changed to since)
             "schedule": week_to_json(self.week),
             "schedule_enabled": self.schedule_enabled,
             "hold": self.hold.as_dict() if self.hold else None,
@@ -1050,6 +1260,7 @@ class ComfortController:
             "window_resume_at": self._window_resume_at.isoformat() if self._window_resume_at else None,
             "window_pause_at": self._window_pause_at.isoformat() if self._window_pause_at else None,
             "window_restore": self._window_restore,
+            "followers_owed": sorted(self._follower_owed),
             "applied_through": self._applied_through.isoformat() if self._applied_through else None,
             "reapply": list(self._reapply) if self._reapply is not None else None,
             "reapply_base": list(self._reapply_base) if self._reapply_base is not None else None,
@@ -1068,7 +1279,7 @@ class ComfortController:
 
     @callback
     def _save_learning(self) -> None:
-        if not self._learn_pending:
+        if not self._learn_pending and not self._stopped:
             self._learn_pending = True
             self._learn_store.async_delay_save(self._learn_data, 60)
 
@@ -1260,7 +1471,7 @@ class ComfortController:
             heat, cool = period.heat, period.cool
         state = self.source_state()
         # In virtual Off the thermostat shows the fallback, not what to go back to.
-        if state is not None and not self.virtual_off:
+        if state is not None and not self.virtual_off and not self._stale(state):
             attrs = state.attributes
             low = _as_float(attrs.get(ATTR_TARGET_TEMP_LOW))
             high = _as_float(attrs.get(ATTR_TARGET_TEMP_HIGH))
@@ -1389,6 +1600,8 @@ class ComfortController:
         else:
             until, started = self._hold_until(duration), dt_util.utcnow()
         self.hold = Hold(heat, cool, until, started)
+        self._echo = {}  # held: what the thermostat answered to an earlier write no longer counts
+        self._follower_echo.clear()
         self._logged_hold = (logged, started, self._block_key()) if logged is not None else None
         self._save()
         self._reschedule()
@@ -1398,7 +1611,7 @@ class ComfortController:
             if mode and mode != HVACMode.OFF:
                 # The source may already be in it (Heat at the fallback); the followers still come back.
                 try:
-                    await self.async_set_mode(mode)
+                    await self._async_set_mode(mode)
                 except HomeAssistantError as err:
                     _LOGGER.warning("Couldn't set %s to %s: %s", self.source, mode, err)
             elif (state := self.source_state()) is not None and state.state not in UNAVAILABLE and state.state != HVACMode.OFF:
@@ -1490,7 +1703,7 @@ class ComfortController:
                 block = dict(item)
                 try:
                     start = int(block.get("start", 0))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     start = 0
                 mode = block.get("mode")
                 # A block keeping the mode it has isn't a new choice: the card and suggestions
@@ -1515,7 +1728,7 @@ class ComfortController:
                         # The hidden cool value never blocks a warmer heat set point
                         # (turning cooling back on widens the gap again when the schedule loads).
                         cool = max(cool, float(block.get("heat")))
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         pass  # week_from_json reports the bad heat value
                     block["cool"] = cool
                 new_day.append(block)
@@ -1673,10 +1886,14 @@ class ComfortController:
             "cool": cool,
             "fan": state.attributes.get(ATTR_FAN_MODE) if state else None,
             "source_mode": state.state if state is not None and state.state not in UNAVAILABLE else None,
+            # (With the main Off they're off because of it, and come back on with it.)
+            # (One still owed a mode is off only because it missed it, not by hand.)
             "followers_off": [
                 entity_id
                 for entity_id in self.followers
-                if (follower := self.hass.states.get(entity_id)) is not None
+                if mode != HVACMode.OFF
+                and entity_id not in self._follower_owed
+                and (follower := self.hass.states.get(entity_id)) is not None
                 and follower.state == HVACMode.OFF
             ],
             "follower_modes": {
@@ -1729,11 +1946,19 @@ class ComfortController:
         self._update_windows()
 
     @callback
-    def _window_device_changed(self, _event: Event[EventStateChangedData]) -> None:
+    def _window_device_changed(self, event: Event[EventStateChangedData]) -> None:
+        """A follower changed."""
+        data = event.data if event else {}
+        entity_id, new = data.get("entity_id"), data.get("new_state")
+        if new is not None and (answer := self._follower_echo.get(entity_id)) is not None:
+            sent, repeats, _ = self._follower_sent.get(entity_id, ({}, 0, {}))
+            self._note_answer(data.get("old_state"), new, sent, *answer, repeats > 1)
         if self.window_suppressed:
             self.hass.async_create_task(
                 self._async_apply_window_off(), f"{DOMAIN} enforce window pause"
             )
+        elif self._follower_owed:
+            self.hass.async_create_task(self._async_followers_owed(), f"{DOMAIN} follower modes")
 
     @callback
     def _update_windows(self, starting: bool = False) -> None:
@@ -1780,17 +2005,23 @@ class ComfortController:
                     if display_changed:
                         self.async_notify_listeners()
                     return
-            if not self.window_suppressed and not self._window_resuming:
+            new_pause = not self.window_suppressed and not self._window_resuming
+            if new_pause:
                 # (Reopened while the restore is going out: the thermostat's Off isn't what to come back to.)
                 self._window_restore = self._window_snapshot()
             if self._window_phase == "pending":
                 display_changed = True  # (the wait ended in a pause; no write may follow to say so)
             self._window_phase = "open"
+            self._window_owed = False  # a new pause: it keeps the same restore
             self._window_delay_started = None
             self._window_resume_at = None
             self._window_pause_at = None
             self._cancel_window_timer()
             self._save()
+            if new_pause:
+                # A block still waiting (it began while the thermostat was unreachable) is part of what
+                # to come back to, before anything picked during the pause.
+                self._sync_block(quiet=True)
             self.hass.async_create_task(
                 self._async_apply_window_off(), f"{DOMAIN} pause for window"
             )
@@ -1897,7 +2128,28 @@ class ComfortController:
             return mode if self.uses_native_heat_cool() or self.can_emulate() else None
         return mode if mode in self._source_modes() else None
 
-    async def _async_resume_window(self, *, force: bool = False) -> None:
+    def _mode_possible(self, mode: str) -> bool:
+        """False for a mode that will be refused every time (an unreachable thermostat doesn't say)."""
+        state = self.source_state()
+        if state is None or state.state in UNAVAILABLE:
+            return True
+        if mode == HVACMode.OFF:
+            return self.off_available
+        return self._restorable_mode(mode) is not None
+
+    @callback
+    def _keep_restore_owed(self) -> None:
+        """The restore couldn't be done: keep the pause's restore, and try again later."""
+        now = dt_util.utcnow()
+        self._cancel_window_timer()
+        self._window_phase = "delay"
+        self._window_delay_started = self._window_delay_started or now
+        self._window_resume_at = now
+        self._save()
+        self.async_notify_listeners()
+
+    async def _async_resume_window(self, *, force: bool = False, pick: str | None = None) -> None:
+        """Put back what the pause interrupted. `pick`: a mode the user chose instead, while a failed restore is owed."""
         if (self._window_open and not force) or self._window_resuming:
             return
         state = self.source_state()
@@ -1905,17 +2157,13 @@ class ComfortController:
             # Nothing to restore into: the pause and what to come back to stay until the thermostat
             # is back (_source_changed resumes then), or a Home Assistant restart would lose them.
             if self.window_suppressed:
-                now = dt_util.utcnow()
-                self._cancel_window_timer()
-                self._window_phase = "delay"
-                self._window_delay_started = self._window_delay_started or now
-                self._window_resume_at = now
-                self._save()
-                self.async_notify_listeners()
+                self._keep_restore_owed()
             return
         restore = dict(self._window_restore or {})
         self._follower_off_sent.clear()  # the pause's Offs are over
         self._window_resuming = True
+        owed, self._window_owed = self._window_owed, False
+        self._window_tried = dt_util.utcnow()
         self._cancel_window_timer()
         self._window_phase = None
         self._window_delay_started = None
@@ -1924,13 +2172,28 @@ class ComfortController:
         self.async_notify_listeners()
         try:
             # A block that began during the pause was folded into the restore when it began.
-            target_mode = self._restorable_mode(restore.get("mode")) or self._restorable_mode(self.last_active_mode)
+            target_mode = pick or self._restorable_mode(restore.get("mode")) or self._restorable_mode(self.last_active_mode)
             target_fan = restore.get("fan")
             followers_off = set(restore.get("followers_off") or [])
+            for entity_id in followers_off:
+                self._owe_follower(entity_id, False)  # off before the pause: nothing to deliver
             if target_mode:
                 try:
-                    await self.async_set_mode(str(target_mode), exclude_followers=followers_off)
-                except HomeAssistantError as err:
+                    await self._async_set_mode(str(target_mode), exclude_followers=followers_off)
+                except Exception as err:  # (a TimeoutError from a cloud integration is no HomeAssistantError)
+                    if pick:
+                        # The user's own choice failed: they're told, and what was owed still is.
+                        if not self.window_suppressed:
+                            self._window_owed = owed
+                            self._keep_restore_owed()
+                        raise
+                    if not self.window_suppressed and self._mode_possible(str(target_mode)):
+                        (_LOGGER.debug if owed else _LOGGER.warning)(
+                            "Could not restore %s after the window pause: %s (will retry)", self.source, err
+                        )
+                        self._window_owed = True
+                        self._keep_restore_owed()
+                        return
                     _LOGGER.warning("Could not restore %s after the window pause: %s", self.source, err)
             if self.window_suppressed:
                 return  # a window opened again meanwhile: that pause keeps the same restore
@@ -1942,7 +2205,14 @@ class ComfortController:
                     if entity_id in self.followers and follower is not None and follower.state not in UNAVAILABLE and follower.state != HVACMode.OFF:
                         await self._async_set_follower_mode(entity_id, follower, str(was))
             if target_fan:
-                await self.async_set_fan(str(target_fan))
+                try:
+                    await self._async_set_fan(str(target_fan))
+                except Exception as err:
+                    _LOGGER.warning("Couldn't set %s fan to %s: %s (will retry)", self.source, target_fan, err)
+                    self._reapply = ((self._reapply or (None, None))[0], str(target_fan))
+                    self._block_failed = (None, str(target_fan))
+                    self._block_tried = dt_util.utcnow()
+                    self._save()
             if self.window_suppressed:
                 return
             if self.desired() is None and target_mode != HVACMode.OFF:
@@ -1958,7 +2228,7 @@ class ComfortController:
             if not self.window_suppressed:
                 self._window_restore = None
                 self._save()
-            elif not self._window_open and (
+            elif not self._window_owed and not self._window_open and (
                 self._window_phase == "open"
                 or (self._window_phase == "delay" and (self._window_resume_at is None or self._window_resume_at <= dt_util.utcnow()))
             ):
@@ -1969,31 +2239,40 @@ class ComfortController:
         """Keep the main thermostat and every follower off for the window override."""
         if not self.window_suppressed:
             return
-        state = self.source_state()
-        if state is not None and state.state not in UNAVAILABLE:
-            if self.native_off():
-                if state.state != HVACMode.OFF:
-                    await self._async_set_source_mode(HVACMode.OFF)
-            elif (fallback := self.off_fallback_temperature) is not None:
-                modes = state.attributes.get(ATTR_HVAC_MODES) or []
-                if state.state != HVACMode.HEAT:
-                    if HVACMode.HEAT not in modes:
-                        _LOGGER.warning("Could not pause %s for an open window: it has no Off or Heat mode", self.source)
-                    else:
-                        self._mode_target = HVACMode.HEAT
-                        self._mode_write = dt_util.utcnow()
-                        self._log_write(self.source, {ATTR_HVAC_MODE: HVACMode.HEAT})
-                        await self.hass.services.async_call(
-                            CLIMATE_DOMAIN,
-                            SERVICE_SET_HVAC_MODE,
-                            {ATTR_ENTITY_ID: self.source, ATTR_HVAC_MODE: HVACMode.HEAT},
-                            blocking=True,
-                        )
-                if not (_same(state.attributes.get(ATTR_TEMPERATURE), fallback) or _rounded(state.attributes.get(ATTR_TEMPERATURE), fallback, state, self._unit())):
-                    await self._async_send(state, {ATTR_TEMPERATURE: fallback})
-            else:
-                _LOGGER.warning("Could not pause %s for an open window: no Off fallback is configured", self.source)
-        await self._async_set_followers_off(self.off_fallback_temperature)
+        if self._window_owed:
+            # The window is closed and the restore failed: nothing to keep off, try the restore again
+            # (not right after a try: its own echo would loop).
+            if self._window_tried is None or dt_util.utcnow() - self._window_tried >= WRITE_GRACE:
+                await self._async_resume_window()
+            return
+        try:
+            state = self.source_state()
+            if state is not None and state.state not in UNAVAILABLE:
+                if self.native_off():
+                    if state.state != HVACMode.OFF:
+                        await self._async_set_source_mode(HVACMode.OFF)
+                elif (fallback := self.off_fallback_temperature) is not None:
+                    modes = state.attributes.get(ATTR_HVAC_MODES) or []
+                    if state.state != HVACMode.HEAT:
+                        if HVACMode.HEAT not in modes:
+                            _LOGGER.warning("Could not pause %s for an open window: it has no Off or Heat mode", self.source)
+                            return  # (the fallback sent in Cool would run the AC flat out)
+                        else:
+                            self._mode_target = HVACMode.HEAT
+                            self._mode_write = dt_util.utcnow()
+                            self._log_write(self.source, {ATTR_HVAC_MODE: HVACMode.HEAT})
+                            await self.hass.services.async_call(
+                                CLIMATE_DOMAIN,
+                                SERVICE_SET_HVAC_MODE,
+                                {ATTR_ENTITY_ID: self.source, ATTR_HVAC_MODE: HVACMode.HEAT},
+                                blocking=True,
+                            )
+                    if not (_same(state.attributes.get(ATTR_TEMPERATURE), fallback) or _rounded(state.attributes.get(ATTR_TEMPERATURE), fallback, state, self._unit())):
+                        await self._async_send(state, {ATTR_TEMPERATURE: fallback})
+                else:
+                    _LOGGER.warning("Could not pause %s for an open window: no Off fallback is configured", self.source)
+        finally:  # (the followers go off whether or not the main thermostat takes it)
+            await self._async_set_followers_off(self.off_fallback_temperature)
 
     # ------------------------------------------------------------------ presence
 
@@ -2062,6 +2341,10 @@ class ComfortController:
                 self.async_notify_listeners()
             elif held_away:
                 self._not_away_after_all()
+            if self._was_away or self._saved_left_at:
+                # Where presence was isn't carried on: storage mustn't bring it back at a later restart.
+                self._was_away, self._saved_left_at = False, None
+                self._save()
             return
         if self.away or self._away_unsub is not None:
             return
@@ -2228,18 +2511,31 @@ class ComfortController:
         change_at, block = nxt
         if self.effective_period_mode(block.mode) == HVACMode.OFF:
             return None, None
-        if self._early is not None and change_at == self._early_for:
+        started = self._early is not None and change_at == self._early_for
+        state = self.source_state()
+        if state is None or state.state in UNAVAILABLE:
+            return (block, change_at) if started else (None, None)
+        mode = HVACMode.HEAT_COOL if self.emulating else state.state
+        next_mode = self.effective_period_mode(block.mode) or mode
+        now_block = self.active()[2]
+        warmer = block.heat > now_block.heat
+        cooler = self.cooling_enabled and block.cool < now_block.cool
+        if started and not (warmer or cooler):
+            warmer = cooler = True  # edited meanwhile: only the modes can stop it
+        # A side counts only if it runs both now and in the block's own mode.
+        warmer = warmer and all(m in (HVACMode.HEAT, HVACMode.HEAT_COOL) for m in (mode, next_mode))
+        cooler = cooler and all(m in (HVACMode.COOL, HVACMode.HEAT_COOL) for m in (mode, next_mode))
+        if not (warmer or cooler):
+            return None, None
+        if started:
             return block, change_at  # once started, stay started until the block begins
         minutes = (change_at - dt_util.utcnow()).total_seconds() / 60
-        state = self.source_state()
-        temp = _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE)) if state else None
-        if minutes > cap or temp is None or state is None:
+        temp = None if self._stale(state) else _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE))
+        if minutes > cap or temp is None:
             return None, None
-        mode = HVACMode.HEAT_COOL if self.emulating else state.state
-        now_block = self.active()[2]
-        if block.heat > now_block.heat and temp < block.heat and mode in (HVACMode.HEAT, HVACMode.HEAT_COOL):
+        if warmer and temp < block.heat:
             kind, degrees = "heat", block.heat - temp
-        elif self.cooling_enabled and block.cool < now_block.cool and temp > block.cool and mode in (HVACMode.COOL, HVACMode.HEAT_COOL):
+        elif cooler and temp > block.cool:
             kind, degrees = "cool", temp - block.cool
         else:
             return None, None
@@ -2265,61 +2561,181 @@ class ComfortController:
         self, mode: str, *, exclude_followers: set[str] | None = None
     ) -> None:
         """Mode chosen on our thermostat entity."""
+        self._picking += 1
+        try:
+            await self._async_set_mode(mode, exclude_followers=exclude_followers)
+        except Exception:
+            self._block_tried = dt_util.utcnow()  # (a late landing gets its time before the retry)
+            if self._mode_late is not None and self._mode_late["mode"] == mode:
+                self._mode_late["pick"] = True
+            raise
+        else:
+            # It went through (or is stored in a pause's restore): it wins over a block's mode still owed.
+            self._forget_owed(mode=True)
+        finally:
+            self._picking -= 1
+
+    @callback
+    def _see_mode(self) -> None:
+        """Our own mode change is done. (One that needs nothing from the thermostat reports nothing.)"""
+        if not self.window_suppressed and (mode := self.proxy_mode()) is not None and mode not in UNAVAILABLE:
+            self._last_seen_mode = mode
+
+    def _mode_fields(self) -> tuple[Any, ...]:
+        return self.emulating, self.virtual_off, self.last_active_mode, self._last_changeover
+
+    def _at_fallback(self, state: State) -> bool:
+        fallback, reported = self.off_fallback_temperature, state.attributes.get(ATTR_TEMPERATURE)
+        return fallback is not None and (_same(reported, fallback) or _rounded(reported, fallback, state, self._unit()))
+
+    async def _async_change_mode(
+        self, before: tuple[Any, ...], mode: str, sent: str, send: Any, finish: Any, *, virtual: bool = False
+    ) -> None:
+        """Send the mode change the user (or a block, or a restore) asked for as `mode`, then `finish` it.
+
+        `sent` is what goes to the thermostat. A call can raise although the thermostat applied it (a cloud
+        timeout): if it reports `sent` by then, the change stands. If not, what was set ahead of the call
+        (for its echo) goes back, until a late report of `sent` says it did arrive (_late_echo).
+        """
+        ahead = self._mode_fields()
+        was = self.source_state()
+        self._mode_late = self._followers_late = None
+        try:
+            await send
+        except Exception as err:
+            state = self.source_state()
+            # (Virtual Off is Heat at the fallback: Heat from before the call says nothing on its own.)
+            if not (
+                state is not None and state.state == sent
+                and (not virtual or was is None or was.state != sent or self._at_fallback(state))
+            ):
+                names = ("emulating", "virtual_off", "last_active_mode", "_last_changeover")
+                for name, old, set_to in zip(names, before, ahead):
+                    if getattr(self, name) == set_to:  # (not changed by something else meanwhile)
+                        setattr(self, name, old)
+                self._mode_late = {
+                    "mode": mode, "sent": sent, "virtual": virtual, "finish": finish,
+                    "ahead": ahead, "back": self._mode_fields(), "when": dt_util.utcnow(),
+                }
+                self._save()
+                self.async_notify_listeners()
+                raise
+            _LOGGER.warning("%s is in %s although setting it failed: %s", self.source, sent, err)
+            await finish()
+            self._request_write()  # (the failed call may have cut off what came after the mode)
+            return
+        await finish()
+
+    def _late_echo(self, old: State | None, new: State) -> bool:
+        """The thermostat reports a mode change whose call had raised: do what it would have done."""
+        late = self._mode_late
+        if late is None or old is None or new.state in UNAVAILABLE:
+            return False
+        if dt_util.utcnow() - late["when"] >= WRITE_GRACE:
+            self._mode_late = None
+            return False
+        arrived = new.state == late["sent"] and (
+            old.state != new.state or (late["virtual"] and self._at_fallback(new) and not self._at_fallback(old))
+        )
+        if not arrived:
+            if old.state != new.state and old.state not in UNAVAILABLE:
+                self._mode_late = None  # another mode since: that one counts
+            return False
+        self._mode_late = None
+        names = ("emulating", "virtual_off", "last_active_mode", "_last_changeover")
+        for name, back, ahead in zip(names, late["back"], late["ahead"]):
+            if getattr(self, name) == back:
+                setattr(self, name, ahead)
+        self._mode_target, self._mode_write = new.state, dt_util.utcnow()  # ours, not the wall's
+        if self._reapply is not None and (late.get("pick") or self._reapply[0] == late["mode"]) and self._block_writing is None:
+            self._forget_owed(mode=True)
+        if self.window_suppressed:
+            if self._window_restore is not None:
+                self._window_restore["mode"] = late["mode"]  # the restore (or a pick made instead of it) arrived
+        else:
+            self.hass.async_create_task(late["finish"](), f"{DOMAIN} finish mode change")
+            self._request_write()
+        self._save()
+        return True
+
+    async def _async_set_mode(
+        self, mode: str, *, exclude_followers: set[str] | None = None
+    ) -> None:
         if self._window_phase == "open" and mode != HVACMode.OFF:
             raise HomeAssistantError("Close all window contacts before turning heating or cooling on")
         if self.window_suppressed and mode == HVACMode.OFF:
             if self._window_restore is not None:
                 self._window_restore["mode"] = HVACMode.OFF
                 self._save()
+                if self._window_owed:
+                    await self._async_resume_window()
             return
         if self._window_phase == "delay" and mode != HVACMode.OFF:
-            await self._async_resume_window()
+            if not self._window_owed:
+                await self._async_resume_window()
+            if self._window_owed and (self.cooling_enabled or mode not in (HVACMode.COOL, HVACMode.HEAT_COOL)):
+                await self._async_resume_window(pick=mode)
+                return
             if self.window_suppressed:
                 raise HomeAssistantError(f"{self.source} is unavailable; it can't be turned on yet")
             if self.proxy_mode() == mode:
                 return
         if not self.cooling_enabled and mode in (HVACMode.COOL, HVACMode.HEAT_COOL):
             raise HomeAssistantError("Cooling is disabled for this Comfort Schedule")
+        before = self._mode_fields()
         if mode == HVACMode.OFF:
+            if not self.off_available:
+                raise HomeAssistantError(
+                    f"{self.source} has no Off mode; configure an Off fallback temperature first"
+                    if self.off_fallback_temperature is None
+                    else f"{self.source} has no Off mode, and no Heat mode to hold the Off fallback in"
+                )
             self.emulating = False
+
+            async def off_finish() -> None:
+                await self._async_set_followers_off(self.off_fallback_temperature)
+                self._see_mode()
+                self._save()
+                self.async_notify_listeners()
+
             if self.native_off():
                 self._thermostat_setpoints()  # remember what the thermostat has, for followers to go back to
                 self.virtual_off = False
-                await self._async_set_source_mode(HVACMode.OFF, exclude_followers)
-                await self._async_set_followers_off(self.off_fallback_temperature)
-            elif self.off_fallback_temperature is not None:
+                send = self._async_set_source_mode(HVACMode.OFF, exclude_followers)
+                await self._async_change_mode(before, mode, HVACMode.OFF, send, off_finish)
+            else:
                 self._thermostat_setpoints()  # remember what the thermostat has, before the fallback replaces it
                 self.virtual_off = True
-                await self._async_apply_virtual_off()
-            else:
-                raise HomeAssistantError(
-                    f"{self.source} has no Off mode; configure an Off fallback temperature first"
-                )
-            self._save()
-            self.async_notify_listeners()
+                send = self._async_apply_virtual_off(sync_followers=False)  # (off_finish does them)
+                await self._async_change_mode(before, mode, HVACMode.HEAT, send, off_finish, virtual=True)
             return
         # Taken before virtual Off is cleared: after that a state change would read the
         # fallback back from the device as the set points.
         restore = self._thermostat_setpoints() if self.virtual_off else None
         was_off = (state := self.source_state()) is not None and state.state == HVACMode.OFF
         self.virtual_off = False
+
+        async def on_finish() -> None:
+            await self._async_leave_virtual_off(restore)
+            if was_off:
+                await self._async_followers_back()
+            self._see_mode()
+            self._save()
+            self._request_write()
+            self.async_notify_listeners()
+
         if mode == HVACMode.HEAT_COOL and not self.uses_native_heat_cool():
             if not self.can_emulate():
                 raise HomeAssistantError(f"{self.source} has no Heat/Cool mode and can't switch between Heat and Cool")
             self.emulating = True
             self._last_changeover = dt_util.utcnow()
             self.note_mode(HVACMode.HEAT_COOL)
-            await self._async_set_source_mode(self._pick_mode(), exclude_followers)
+            sent = self._pick_mode()
         else:
             self.emulating = False
             self.note_mode(mode)
-            await self._async_set_source_mode(mode, exclude_followers)
-        await self._async_leave_virtual_off(restore)
-        if was_off:
-            await self._async_followers_back()
-        self._save()
-        self._request_write()
-        self.async_notify_listeners()
+            sent = mode
+        await self._async_change_mode(before, mode, sent, self._async_set_source_mode(sent, exclude_followers), on_finish)
 
     async def _async_leave_virtual_off(self, restore: tuple[float, float] | None) -> None:
         """Back from virtual Off with nothing planned (paused, no hold): put the set points back, once.
@@ -2358,11 +2774,38 @@ class ComfortController:
         elif seen is not None and (self.proxy_mode() != seen or self.emulating):
             await self._async_followers_follow_wall(state.state, seen == HVACMode.OFF)
             self._request_write()
+        await self._async_followers_owed()
+
+    @callback
+    def _owe_follower(self, entity_id: str, owed: bool) -> None:
+        if owed != (entity_id in self._follower_owed):
+            self._follower_owed ^= {entity_id}
+            self._save()
+
+    async def _async_followers_owed(self) -> None:
+        """Followers that are back after missing a mode or Off get the main thermostat's current one, once."""
+        state = self.source_state()
+        if state is None or state.state in UNAVAILABLE or self.window_suppressed:
+            return
+        back = {
+            entity_id
+            for entity_id in self._follower_owed
+            if (follower := self.hass.states.get(entity_id)) is not None and follower.state not in UNAVAILABLE
+        }
+        if not back:
+            return
+        if self._main_off():
+            await self._async_set_followers_off(self.off_fallback_temperature, only=back)
+        elif self.cooling_enabled or state.state not in (HVACMode.COOL, HVACMode.HEAT_COOL):
+            await self._async_set_follower_modes(state.state, set(self.followers) - back)
+        else:
+            return  # the heat-only correction comes first
+        self._request_write()
 
     async def _async_apply_virtual_off(self, *, sync_followers: bool = True) -> None:
         """Keep devices without native Off in Heat at the configured frost target."""
         fallback = self.off_fallback_temperature
-        if fallback is None:
+        if not self._fallback_possible():
             restore = self._thermostat_setpoints() if self.virtual_off else None
             self.virtual_off = False
             await self._async_leave_virtual_off(restore)
@@ -2391,11 +2834,15 @@ class ComfortController:
         if sync_followers:
             await self._async_set_followers_off(fallback)
 
-    async def _async_set_followers_off(self, fallback: float | None) -> None:
+    async def _async_set_followers_off(self, fallback: float | None, only: set[str] | None = None) -> None:
         """Use each follower's native Off, or the shared fallback when it has none."""
         for entity_id in self.followers:
+            if only is not None and entity_id not in only:
+                continue
             state = self.hass.states.get(entity_id)
-            if state is None or state.state in UNAVAILABLE:
+            missed = state is None or state.state in UNAVAILABLE
+            self._owe_follower(entity_id, missed)
+            if missed:
                 continue
             modes = state.attributes.get(ATTR_HVAC_MODES) or []
             if HVACMode.OFF in modes:
@@ -2406,7 +2853,7 @@ class ComfortController:
                             CLIMATE_DOMAIN, SERVICE_SET_HVAC_MODE,
                             {ATTR_ENTITY_ID: entity_id, ATTR_HVAC_MODE: HVACMode.OFF}, blocking=True,
                         )
-                    except HomeAssistantError as err:
+                    except Exception as err:  # (one follower timing out must not stop the others)
                         _LOGGER.warning("Could not turn off %s: %s", entity_id, err)
                 continue
             if HVACMode.HEAT not in modes:
@@ -2415,8 +2862,9 @@ class ComfortController:
             if fallback is None:
                 _LOGGER.warning("Could not turn off %s: configure an Off fallback temperature", entity_id)
                 continue
-            low = _as_float(state.attributes.get(ATTR_MIN_TEMP))
-            high = _as_float(state.attributes.get(ATTR_MAX_TEMP))
+            stale = self._stale(state)  # its limits are still the old unit's
+            low = None if stale else _as_float(state.attributes.get(ATTR_MIN_TEMP))
+            high = None if stale else _as_float(state.attributes.get(ATTR_MAX_TEMP))
             target = fallback + self.follower_offset(entity_id)
             if low is not None:
                 target = max(low, target)
@@ -2445,25 +2893,41 @@ class ComfortController:
                     self._follower_off_sent[entity_id] = (
                         data[ATTR_TEMPERATURE], after.attributes.get(ATTR_TEMPERATURE) if after else reported
                     )
-            except HomeAssistantError as err:
+            except Exception as err:
                 _LOGGER.warning("Could not apply the Off fallback to %s: %s", entity_id, err)
 
     async def _async_set_source_mode(
         self, mode: str, exclude_followers: set[str] | None = None
     ) -> None:
-        await self._async_set_follower_modes(mode, exclude_followers)
+        """The main thermostat, then the followers: a change it doesn't take leaves them where they were."""
         state = self.source_state()
-        if state is not None and state.state == mode:
-            return
-        self._mode_target = mode
-        self._mode_write = dt_util.utcnow()
-        self._log_write(self.source, {ATTR_HVAC_MODE: mode})
-        await self.hass.services.async_call(
-            CLIMATE_DOMAIN,
-            SERVICE_SET_HVAC_MODE,
-            {ATTR_ENTITY_ID: self.source, ATTR_HVAC_MODE: mode},
-            blocking=True,
-        )
+        self._followers_late = None
+        changed = state is None or state.state != mode
+        if changed:
+            self._mode_target = mode
+            self._mode_write = dt_util.utcnow()
+            self._log_write(self.source, {ATTR_HVAC_MODE: mode})
+            try:
+                await self.hass.services.async_call(
+                    CLIMATE_DOMAIN,
+                    SERVICE_SET_HVAC_MODE,
+                    {ATTR_ENTITY_ID: self.source, ATTR_HVAC_MODE: mode},
+                    blocking=True,
+                )
+            except Exception:
+                if (state := self.source_state()) is not None and state.state == mode:
+                    await self._async_set_follower_modes(mode, exclude_followers)  # it landed all the same
+                else:
+                    self._followers_late = (mode, exclude_followers, dt_util.utcnow())
+                raise
+        await self._async_set_follower_modes(mode, exclude_followers)
+        if changed and self.followers:
+            self._request_write()  # their set points, now that they're in the mode
+
+    async def _async_followers_late(self, mode: str, exclude: set[str] | None) -> None:
+        """The main thermostat took a mode after its call had raised: the followers get it now."""
+        await self._async_set_follower_modes(mode, exclude)
+        self._request_write()
 
     async def _async_set_follower_modes(
         self, mode: str, exclude: set[str] | None = None
@@ -2473,7 +2937,9 @@ class ComfortController:
             if exclude and entity_id in exclude:
                 continue
             state = self.hass.states.get(entity_id)
-            if state is None or state.state in UNAVAILABLE:
+            missed = state is None or state.state in UNAVAILABLE
+            self._owe_follower(entity_id, missed)
+            if missed:
                 continue
             await self._async_set_follower_mode(entity_id, state, mode)
 
@@ -2489,14 +2955,16 @@ class ComfortController:
             await self.hass.services.async_call(
                 CLIMATE_DOMAIN, SERVICE_SET_HVAC_MODE, {ATTR_ENTITY_ID: entity_id, ATTR_HVAC_MODE: mode}, blocking=True
             )
-        except HomeAssistantError as err:
+        except Exception as err:  # (a follower that times out must not fail the main thermostat's change)
             _LOGGER.warning("Could not set %s to %s: %s", entity_id, mode, err)
 
     def _pick_mode(self) -> str:
         """Heat or Cool to start Heat/Cool emulation in."""
         state = self.source_state()
         current = state.state if state else None
-        temp = _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE)) if state else None
+        temp = None if self._stale(state) else (
+            _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE)) if state else None
+        )
         heat, cool = self.setpoints()
         if temp is None:
             return current if current in (HVACMode.HEAT, HVACMode.COOL) else HVACMode.HEAT
@@ -2530,7 +2998,7 @@ class ComfortController:
 
     @callback
     def _save_runtime(self) -> None:
-        if not self._runtime_pending:
+        if not self._runtime_pending and not self._stopped:
             self._runtime_pending = True
             self._runtime_store.async_delay_save(self._runtime_data, 300)
 
@@ -2546,8 +3014,10 @@ class ComfortController:
         """
         if not self.emulating or self.window_suppressed:
             return False
+        if self._mode_late is not None and dt_util.utcnow() - self._mode_late["when"] < WRITE_GRACE:
+            return False  # a mode change that raised may still land (an Off must not be switched back on)
         state = self.source_state()
-        if state is None or state.state not in (HVACMode.HEAT, HVACMode.COOL):
+        if state is None or state.state not in (HVACMode.HEAT, HVACMode.COOL) or self._stale(state):
             return False
         temp = _as_float(state.attributes.get(ATTR_CURRENT_TEMPERATURE))
         if temp is None:
@@ -2679,6 +3149,15 @@ class ComfortController:
                 self._apply()
             return
         mode, fan = self.effective_period_mode(pending[0]), pending[1]
+        if not pending[2] and self._block_writing == (mode, fan):
+            if not quiet:  # that pair is going out right now
+                self._apply()
+            return
+        if self._picking and self._block_failed is not None and not pending[2]:
+            # The user is choosing right now: what failed is tried again if that doesn't go through.
+            if not quiet:
+                self._apply()
+            return
         if self.window_suppressed:
             # What to come back to is these, until someone chooses otherwise meanwhile.
             if self._window_restore is not None:
@@ -2696,19 +3175,55 @@ class ComfortController:
                 if not quiet:
                     self._apply()
                 return
+        failed = self._block_failed
         self._mark_applied()
         if not mode and not fan:
             if not quiet:
                 self._apply()
             return
-        return self.hass.async_create_task(self._async_apply_block(mode, fan), f"{DOMAIN} enter period")
+        # Owed until it has gone out: a restart in between, or a failed write, must not lose it.
+        self._reapply = self._block_writing = (mode, fan)
+        self._block_failed = failed
+        self._block_tried = dt_util.utcnow()
+        self._block_seq += 1
+        return self.hass.async_create_task(self._async_apply_block(mode, fan, self._block_seq), f"{DOMAIN} enter period")
 
     @callback
     def _mark_applied(self) -> None:
         """Every block start so far has been dealt with: a restart must not redo them."""
         self._applied_through = dt_util.utcnow()
         self._reapply = self._reapply_base = None
+        self._block_failed = self._block_writing = None
         self._save()
+
+    @callback
+    def _forget_owed(self, mode: bool = False, fan: bool = False) -> None:
+        """The user chose a mode or fan: a block's write that failed (or is going out) no longer wants its own.
+
+        What a hold, vacation or Away is merely putting off (nothing failed) is left as it is.
+        """
+        if self._reapply is None or (self._block_failed is None and self._block_writing is None):
+            return
+        owed = (None if mode else self._reapply[0], None if fan else self._reapply[1])
+        if owed == self._reapply:
+            return
+        self._reapply = owed if any(owed) else None
+        if self._reapply is None:
+            self._reapply_base = self._block_failed = None
+        elif self._reapply_base is not None:
+            self._reapply_base = (None if mode else self._reapply_base[0], None if fan else self._reapply_base[1])
+        self._save()
+
+    @callback
+    def _retry_block(self) -> None:
+        """Try a block's failed mode / fan write again (not right after a try: its own echo would loop)."""
+        if (
+            self._block_failed is not None
+            and self._block_writing is None
+            and self._block_tried is not None
+            and dt_util.utcnow() - self._block_tried >= WRITE_GRACE
+        ):
+            self._sync_block(quiet=True)
 
     @callback
     def _enter_running(self) -> None:
@@ -2756,16 +3271,43 @@ class ComfortController:
                 self._applied_through = dt_util.as_utc(moment)
                 return
 
-    async def _async_apply_block(self, mode: str | None, fan: str | None) -> None:
-        mode_changed = False
-        if mode and self.proxy_mode() != mode:
-            try:
-                await self.async_set_mode(mode)  # also writes the set points for the new mode
-                mode_changed = True
-            except HomeAssistantError as err:
-                _LOGGER.warning("Schedule: couldn't set %s to %s: %s", self.source, mode, err)
-        if fan:
-            await self.async_set_fan(fan)
+    async def _async_apply_block(self, mode: str | None, fan: str | None, seq: int) -> None:
+        mode_changed = mode_failed = fan_failed = False
+        failed = self._block_failed or (None, None)  # what failed the last time: warned about already
+        try:
+            if mode and self.proxy_mode() != mode:
+                try:
+                    await self._async_set_mode(mode)  # also writes the set points for the new mode
+                    mode_changed = True
+                except Exception as err:  # (a TimeoutError from a cloud integration is no HomeAssistantError)
+                    mode_failed = not self.window_suppressed and self._mode_possible(mode)
+                    (_LOGGER.debug if failed[0] == mode else _LOGGER.warning)(
+                        "Schedule: couldn't set %s to %s: %s", self.source, mode, err
+                    )
+            if fan:
+                try:
+                    state = self.source_state()
+                    if not self.window_suppressed and (state is None or state.state in UNAVAILABLE):
+                        fan_failed = True  # gone since the block began: still owed
+                    else:
+                        await self._async_set_fan(fan)
+                except Exception as err:
+                    fan_failed = True
+                    (_LOGGER.debug if failed[1] == fan else _LOGGER.warning)(
+                        "Schedule: couldn't set %s fan to %s: %s", self.source, fan, err
+                    )
+        finally:
+            if seq == self._block_seq and self._block_writing is not None:
+                # Only what failed stays owed, less anything the user has chosen meanwhile.
+                owed = self._reapply or (None, None)
+                left = tuple(
+                    now if now != sent or bad else None  # (another by now, from a schedule edit: that's still owed)
+                    for now, sent, bad in zip(owed, (mode, fan), (mode_failed, fan_failed))
+                )
+                self._block_writing = None
+                self._reapply = left if any(left) else None
+                self._block_failed = self._reapply if mode_failed or fan_failed else None
+                self._save()
         if not mode_changed:
             self._apply()
 
@@ -2774,30 +3316,48 @@ class ComfortController:
         return list(state.attributes.get(ATTR_FAN_MODES) or []) if state else []
 
     async def async_set_fan(self, fan: str) -> None:
+        """Fan chosen on our thermostat entity."""
+        self._picking += 1
+        try:
+            done = await self._async_set_fan(fan)
+        except Exception as err:
+            self._block_tried = dt_util.utcnow()
+            if not isinstance(err, HomeAssistantError):
+                raise
+            _LOGGER.warning("Couldn't set %s fan to %s: %s", self.source, fan, err)
+        else:
+            if done:
+                self._forget_owed(fan=True)
+        finally:
+            self._picking -= 1
+
+    async def _async_set_fan(self, fan: str) -> bool:
+        """False if there was nothing to send it to, or the thermostat has no such fan mode."""
         if self.window_suppressed:
             if self._window_restore is not None:
                 self._window_restore["fan"] = fan
                 self._save()
                 self.async_notify_listeners()
-            return
+            return True
         state = self.source_state()
-        if state is None or state.attributes.get(ATTR_FAN_MODE) == fan:
-            return
+        if state is None:
+            return False
+        if state.attributes.get(ATTR_FAN_MODE) == fan:
+            return True
         if fan not in self.fan_modes():
             _LOGGER.warning("Schedule: %s has no fan mode '%s'", self.source, fan)
-            return
-        try:
-            await self.hass.services.async_call(
-                CLIMATE_DOMAIN,
-                SERVICE_SET_FAN_MODE,
-                {ATTR_ENTITY_ID: self.source, ATTR_FAN_MODE: fan},
-                blocking=True,
-            )
-        except HomeAssistantError as err:
-            _LOGGER.warning("Couldn't set %s fan to %s: %s", self.source, fan, err)
+            return False
+        await self.hass.services.async_call(
+            CLIMATE_DOMAIN,
+            SERVICE_SET_FAN_MODE,
+            {ATTR_ENTITY_ID: self.source, ATTR_FAN_MODE: fan},
+            blocking=True,
+        )
+        return True
 
     @callback
     def _resync(self, _now: datetime) -> None:
+        self._retry_block()
         self._request_write()
 
     # ------------------------------------------------------------------ writing to the thermostat
@@ -2827,6 +3387,29 @@ class ComfortController:
                 return {ATTR_TEMPERATURE: cool}
         return {}
 
+    def _note_answer(
+        self, old: State | None, new: State, sent: dict[str, float], when: datetime | None,
+        echo: dict[str, Any], again: bool,
+    ) -> None:
+        """Remember what a thermostat reports in answer to a write, and forget it once it reports something else.
+
+        A rounded form of what was sent is in place only when it is that answer: a change after the
+        write, or any report after it went out `again`. A value it merely showed before the write
+        (a wall change a step from the plan, or a write it dropped) is not.
+        """
+        for key, want in sent.items():
+            value = new.attributes.get(key)
+            changed = old is None or not _same(old.attributes.get(key), value)
+            same_mode = old is None or old.state == new.state
+            if (
+                (changed or again) and same_mode
+                and when is not None and dt_util.utcnow() - when < WRITE_GRACE
+                and _rounded(value, want, new, self._unit())
+            ):
+                echo[key] = value
+            elif changed or not same_mode:
+                echo.pop(key, None)
+
     def _log_write(self, entity_id: str, data: dict[str, Any]) -> None:
         self.write_log.append({"t": dt_util.utcnow().isoformat(), "entity_id": entity_id, **data})
 
@@ -2844,7 +3427,7 @@ class ComfortController:
                 continue  # held at the Off fallback in Heat: that's its Off
             if not main_off:
                 self._follower_off_sent.pop(entity_id, None)  # back on: its next Off is a new one
-            low, high = (
+            low, high = (None, None) if self._stale(state) else (
                 _as_float(state.attributes.get(ATTR_MIN_TEMP)),
                 _as_float(state.attributes.get(ATTR_MAX_TEMP)),
             )
@@ -2854,12 +3437,16 @@ class ComfortController:
                 low if low is not None else heat + offset, high if high is not None else cool + offset,
             )
             data = self._needed(state, f_heat, f_cool)
+            echo = self._follower_echo.get(entity_id, (None, {}))[1]
             if (
                 data
                 and self._follower_sent.get(entity_id, ({},))[0] == data
-                and all(_rounded(state.attributes.get(key), want, state, self._unit()) for key, want in data.items())
+                and all(
+                    _same(state.attributes.get(key), want) or _same(state.attributes.get(key), echo.get(key))
+                    for key, want in data.items()
+                )
             ):
-                continue  # this went out already and it's within a step of it: the follower rounds, it's in place
+                continue  # this went out already and it answered with a rounded form: it's in place
             if not data:
                 self._follower_sent.pop(entity_id, None)
                 continue
@@ -2871,12 +3458,17 @@ class ComfortController:
             if repeats > MAX_REPEAT_WRITES + 1:
                 continue  # it won't take it; don't keep waking it
             self._log_write(entity_id, data)
+            when, echo = self._follower_echo[entity_id] = (dt_util.utcnow(), {})
             try:
                 await self.hass.services.async_call(
                     CLIMATE_DOMAIN, SERVICE_SET_TEMPERATURE, {ATTR_ENTITY_ID: entity_id, **data}, blocking=True
                 )
-            except HomeAssistantError as err:
+            except Exception as err:
                 _LOGGER.warning("Could not update %s: %s", entity_id, err)
+            else:
+                after = self.hass.states.get(entity_id)
+                if after is not None and after is not state:  # it answered during the call
+                    self._note_answer(state, after, data, when, echo, repeats > 1)
 
     async def _async_write(self) -> None:
         requests = self._write_requests
@@ -2890,6 +3482,8 @@ class ComfortController:
     async def _async_write_now(self) -> None:
         if self.window_suppressed:
             await self._async_apply_window_off()
+            return
+        if self._unit_waiting():
             return
         main_off = self._main_off()
         if self.virtual_off:
@@ -2909,7 +3503,12 @@ class ComfortController:
         heat, cool, _ = desired
         attrs = state.attributes
         data = self._needed(state, heat, cool)
-        if not data:
+        if not data or (
+            # What we last sent, as the thermostat answered that it stored it: it's in place.
+            data == self._expected
+            and self._last_write is not None
+            and all(_same(attrs.get(key), want) or _same(attrs.get(key), self._echo.get(key)) for key, want in data.items())
+        ):
             self._repeats = 0
             self._failed_write = None
             if not self._mode_ours:
@@ -2922,7 +3521,10 @@ class ComfortController:
             # battery-powered device with the same command.
             self._repeats += 1
             if self._repeats > MAX_REPEAT_WRITES:
-                if self._repeats == MAX_REPEAT_WRITES + 1:
+                if self._repeats == MAX_REPEAT_WRITES + 1 and not all(
+                    # (It showed the rounded form all along: nothing to warn about.)
+                    _rounded(attrs.get(key), want, state, self._unit()) for key, want in data.items()
+                ):
                     _LOGGER.warning(
                         "%s still reports %s after being set to %s; not retrying until the plan changes",
                         self.source,
@@ -2950,6 +3552,7 @@ class ComfortController:
         # Record what we expect *before* sending: Z-Wave may report the new value while
         # the call is still in flight, and that echo must not look like a wall change.
         self._expected = dict(data)
+        self._echo = {}
         self._before_write = {key: attrs.get(key) for key in data}
         self._last_write = dt_util.utcnow()
         self._recent_writes = [w for w in self._recent_writes if self._last_write - w[0] < WRITE_GRACE]
@@ -2981,6 +3584,8 @@ class ComfortController:
     def _source_changed(self, event: Event[EventStateChangedData]) -> None:
         old = event.data["old_state"]
         new = event.data["new_state"]
+        if self._stale(old):
+            old = None  # the first report since a unit change: nothing in it is a change made at the wall
         if new is None:
             # The thermostat entity was removed or renamed: nothing is heating or cooling now.
             self.health.source_removed()
@@ -2989,6 +3594,7 @@ class ComfortController:
             if was_running:
                 self._save_runtime()
             return
+        self._note_answer(old, new, self._expected, self._last_write, self._echo, self._repeats > 0)
         if self._limits_pending and self._limits_known():
             self._apply_limits()
         self.health.update(new)
@@ -2997,6 +3603,17 @@ class ComfortController:
         if was_running:
             self._save_runtime()
 
+        arrived = self._late_echo(old, new)
+        if (
+            (late := self._followers_late) is not None and old is not None and old.state != new.state
+            and old.state not in UNAVAILABLE and new.state not in UNAVAILABLE
+        ):
+            self._followers_late = None
+            if (
+                new.state == late[0] and dt_util.utcnow() - late[2] < WRITE_GRACE
+                and not self.window_suppressed and not self.virtual_off
+            ):
+                self.hass.async_create_task(self._async_followers_late(late[0], late[1]), f"{DOMAIN} follower modes")
         if (
             self.window_suppressed
             and self._window_phase == "delay"
@@ -3008,9 +3625,25 @@ class ComfortController:
             # The window closed while the thermostat couldn't be reached: now it can be put back.
             self.hass.async_create_task(self._async_resume_window(), f"{DOMAIN} resume after window")
             return
+        if self._window_owed and not self._window_resuming and new.state not in UNAVAILABLE:
+            if arrived or (
+                old is not None and old.state not in UNAVAILABLE and new.state != old.state
+                and new.state != HVACMode.OFF  # (a failed write falling back to Off isn't someone's choice)
+                and self._window_restore is not None
+            ):
+                # A mode picked at the wall wins over the restore still owed; the rest of it goes ahead.
+                if not (self._mode_target == new.state and self._mode_write is not None
+                        and dt_util.utcnow() - self._mode_write < WRITE_GRACE):
+                    self._window_restore["mode"] = new.state
+                    self._save()
+                self.hass.async_create_task(self._async_resume_window(), f"{DOMAIN} resume after window")
+                self.async_notify_listeners()
+                return
         if self.window_suppressed:
             if old is not None and new.state != old.state and self._mode_target == new.state:
                 self._mode_target = self._mode_write = None  # the pause's own mode write, echoed
+            if (old is None or old.state in UNAVAILABLE) and new.state not in UNAVAILABLE:
+                self._sync_block(quiet=True)  # into the restore, before anything picked from now on
             # The plan keeps running underneath, but the physical thermostat must stay off.
             # In particular, do not turn an Off/fallback report into a hold or stop emulation.
             self.hass.async_create_task(
@@ -3052,7 +3685,7 @@ class ComfortController:
                     )
                     # From virtual Off, Heat is the fallback's own mode: stay Off, don't turn heating on.
                     self.hass.async_create_task(
-                        self._async_apply_virtual_off() if self.virtual_off else self.async_set_mode(safe_mode),
+                        self._async_apply_virtual_off() if self.virtual_off else self._async_set_mode(safe_mode),
                         f"{DOMAIN} heat-only safety",
                     )
             self.async_notify_listeners()
@@ -3077,6 +3710,9 @@ class ComfortController:
             )
             if ours:
                 self._mode_target = self._mode_write = None  # consumed: a later change by hand isn't ours
+            # (In virtual Off a mode picked at the wall is put back, so it chooses nothing.)
+            if not ours and not self.virtual_off and self._block_writing is None and new.state not in UNAVAILABLE:
+                self._forget_owed(mode=True)
             if self.emulating and not ours and new.state not in UNAVAILABLE:
                 # Someone picked a mode at the wall or on the raw entity: they're in charge now.
                 _LOGGER.info("%s set to %s outside Comfort Schedule; stopping Heat/Cool switching", self.source, new.state)
@@ -3084,7 +3720,8 @@ class ComfortController:
                 self._save()
             if not self.emulating:
                 self.note_mode(new.state)
-            if not ours and self.followers and new.state not in UNAVAILABLE:
+            # (Virtual Off puts the main thermostat back: there's nothing for the followers to follow.)
+            if not ours and not self.virtual_off and self.followers and new.state not in UNAVAILABLE:
                 # Our own mode writes already went to the followers; this one came from the wall.
                 self.hass.async_create_task(
                     self._async_followers_follow_wall(new.state, old.state == HVACMode.OFF), f"{DOMAIN} follower modes"
@@ -3098,6 +3735,10 @@ class ComfortController:
             if self.virtual_off or not (_same(heat, cur_heat) and _same(cool, cur_cool)):
                 _LOGGER.debug("Set point changed outside Comfort Schedule; holding %s/%s", heat, cool)
                 self.hass.async_create_task(self.async_set_hold(heat, cool, changed))
+        if old is not None and old.state not in UNAVAILABLE and new.state not in UNAVAILABLE:
+            if self._block_writing is None and old.attributes.get(ATTR_FAN_MODE) != new.attributes.get(ATTR_FAN_MODE):
+                self._forget_owed(fan=True)  # changed at the wall
+            self._retry_block()
         self._evaluate_changeover()
         self.async_notify_listeners()
 

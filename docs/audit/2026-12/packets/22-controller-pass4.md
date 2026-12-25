@@ -1,7 +1,7 @@
 # Packet 22: pass-4 controller fixes (follower memory, owed mode/fan, followers while main unavailable or lacking a mode, window fan, mode echo, duration-only hold in virtual Off, learning leg)
 
 Rating: Judgment. Findings: P4A-1, P4A-3, P4A-4, P4A-5, P4D-3 (Medium), P4A-2, P4A-6, P4A-7, P4B-3 (Low); all verified CONFIRMED. Runner: Sonnet, high.
-Files: controller.py, health.py, tools/emu_test.py, README.md if wording changes. Verifier repros (port into emu checks, FAIL before / pass after): C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p4\v\a.py (P4A-1,4,5,6,7), C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p4\v\b.py (P4A-2,3, P4B-3, P4D-3), loader C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p4\v\harness.py.
+Files: controller.py, health.py, tools/emu_test.py, README.md if wording changes. Verifier repros (port into emu checks, FAIL before / pass after): scratchpad\p4\v\a.py (P4A-1,4,5,6,7), scratchpad\p4\v\b.py (P4A-2,3, P4B-3, P4D-3), loader scratchpad\p4\v\harness.py.
 
 ## Items
 1. P4A-1: _follower_off_sent: record only after the call succeeds; count repeats against what the follower reports after the send (as _follower_sent does), not the pre-send value; pop the entry whenever the follower is written with main_off false (before the `if not data: continue`) and at window resume. Sequences: hand change back during a pause; failed first write; main Off -> follower set by hand -> Heat -> Off again.

@@ -31,7 +31,11 @@
         "title": "Change the thermostat",
         "description": "Point this Comfort Schedule at a replacement thermostat. The schedule, options and history stay; the device's own modes and limits are read again.",
         "data": {
-          "climate_entity": "New thermostat"
+          "climate_entity": "New thermostat",
+          "off_fallback_temperature": "Off fallback temperature"
+        },
+        "data_description": {
+          "off_fallback_temperature": "Emulates Off on controlled thermostats that have Heat but no Off mode. Native Off is always preferred."
         }
       },
       "heat_only": {
@@ -49,7 +53,7 @@
       "own_entity": "That thermostat is already a Comfort Schedule thermostat. Pick the real one.",
       "not_found": "That entity isn't available right now.",
       "fallback_out_of_range": "The Off fallback must be within the thermostat's temperature range.",
-      "window_off_required": "That thermostat has no Off mode, and window sensors need an Off fallback. Set one under Configure first."
+      "window_off_required": "That thermostat has no Off mode, and window sensors need an Off fallback."
     },
     "abort": {
       "already_configured": "This thermostat already has a Comfort Schedule.",

@@ -25,6 +25,9 @@ CONF_CLIMATE_REGISTRY_ID = "climate_registry_id"
 CONF_INITIAL_SCHEDULE = "initial_schedule"
 # Set when the entry was pointed at another thermostat: the next load forgets the old one's stored state.
 CONF_SOURCE_CHANGED = "source_changed"
+# The temperature unit the options (entry data) or the saved state (store) are in.
+CONF_UNIT = "unit"
+TEMPERATURE_UNITS = ("°F", "°C")
 
 # Options
 CONF_DEADBAND = "deadband"
@@ -104,6 +107,10 @@ WRITE_COOLDOWN = 2.0
 # After we write, ignore unexpected set point reports for this long so the
 # device catching up is not mistaken for someone changing it at the wall.
 WRITE_GRACE = timedelta(seconds=120)
+# After a live unit change, how long to hold back writes for the thermostat to report in the new unit.
+UNIT_WAIT = timedelta(minutes=5)
+# hass.data key: {entry_id: when the unit changed under a running entry}. Gone after a restart.
+DATA_UNIT_CHANGED = f"{DOMAIN}_unit_changed"
 # Re-check that the thermostat matches the plan this often (writes only on mismatch).
 RESYNC_INTERVAL = timedelta(minutes=10)
 # Resend an identical command at most this many times if the thermostat won't take it.

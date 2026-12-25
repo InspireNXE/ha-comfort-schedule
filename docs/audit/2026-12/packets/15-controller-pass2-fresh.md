@@ -1,7 +1,7 @@
 # Packet 15: Native Heat/Cool without a range, forced emulation, device-widened gaps, re-applied block modes, virtual Off set points, half-degree steps
 
 Rating: Mechanical. Findings: P2C-3, P2C-4 (Medium), P2C-2, P2C-6, P2C-7, P2C-8 (Low). Runner: Sonnet, high.
-Files: controller.py, climate.py (only for item 6 if needed), tools/emu_test.py. Verifier repro (read-only harness use): C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p2c-verify\repro.py (`python repro.py W:/ha-comfort-schedule`). Port each case to tools/emu_test.py; FAIL before, pass after.
+Files: controller.py, climate.py (only for item 6 if needed), tools/emu_test.py. Verifier repro (read-only harness use): scratchpad\p2c-verify\repro.py (`python repro.py W:/ha-comfort-schedule`). Port each case to tools/emu_test.py; FAIL before, pass after.
 
 ## Items
 1. P2C-3 (Medium): `uses_native_heat_cool()` (~545) looks only at hvac_modes. A thermostat offering heat_cool but with a single target in that mode (no TARGET_TEMPERATURE_RANGE in supported_features, no target_temp_low/high attributes) gets low/high writes forever: HA rejects them (ServiceValidationError), `_async_send` clears `_last_write` on error so the repeat limit never engages, warnings repeat each resync, wall changes are never seen. Fix: native heat_cool counts only when the source supports the range (check `supported_features & ClimateEntityFeature.TARGET_TEMPERATURE_RANGE`, or target_temp_low present); otherwise use emulation when `can_emulate()`, else treat heat_cool as unsupported the way the code already does for thermostats without it. Also make the repeat limiter count failed identical writes so a permanently rejected write doesn't warn every 10 minutes forever (keep one warning, then debug).

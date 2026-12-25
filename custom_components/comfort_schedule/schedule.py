@@ -105,7 +105,7 @@ def week_from_json(data: Any, deadband: float) -> Week:
                 start = int(raw["start"])
                 heat = round(float(raw["heat"]), 1)
                 cool = round(float(raw["cool"]), 1)
-            except (KeyError, TypeError, ValueError) as err:
+            except (KeyError, TypeError, ValueError, OverflowError) as err:
                 raise ValueError(f"{name}: each period needs start, heat and cool") from err
             if not (math.isfinite(heat) and math.isfinite(cool)):
                 raise ValueError(f"{name}: heat and cool must be numbers")
@@ -244,6 +244,26 @@ def _clock_change(start: datetime, end: datetime) -> datetime | None:
 def _same_wall(a: datetime, b: datetime) -> bool:
     """Same date and time on the wall clock (not true for a time skipped in spring)."""
     return (a.date(), a.hour, a.minute) == (b.date(), b.hour, b.minute)
+
+
+def convert_degrees(value: Any, unit: str, *, difference: bool = False, step: float | None = None) -> Any:
+    """`value`, saved in the other unit, in `unit`: a temperature, or a `difference` of two.
+
+    Rounded to `step` (by default 0.5 in °C, whole degrees in °F). Anything but a finite
+    number is returned as it is.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return value
+    if not math.isfinite(number):
+        return value
+    offset = 0 if difference else 32
+    if unit == UnitOfTemperature.CELSIUS:
+        number, step = (number - offset) / 1.8, step or 0.5
+    else:
+        number, step = number * 1.8 + offset, step or 1.0
+    return round(round(number / step) * step, 1)
 
 
 def unit_defaults(unit: str) -> tuple[float, float, float, float, float]:

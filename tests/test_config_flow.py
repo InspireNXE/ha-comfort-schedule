@@ -10,10 +10,11 @@ from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.comfort_schedule.const import DOMAIN
+from custom_components.comfort_schedule.const import DATA_UNIT_CHANGED, DOMAIN
 
 from .conftest import SOURCE
 
@@ -440,6 +441,51 @@ async def test_reconfigure_points_the_entry_at_another_thermostat(hass: HomeAssi
     assert entry.options["follower_entities"] == ["climate.den"] and entry.options["follower_offsets"] == {"climate.den": 2}
 
 
+@pytest.mark.parametrize(
+    ("options", "error", "value"),
+    [
+        ({"window_entities": ["binary_sensor.kitchen_window"]}, "window_off_required", 50),
+        ({"off_fallback_temperature": 40}, "fallback_out_of_range", 46),
+    ],
+)
+async def test_reconfigure_asks_for_the_off_fallback(
+    hass: HomeAssistant, thermostat: str, options: dict, error: str, value: int
+) -> None:
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    hass.states.async_set("climate.attic", "heat", {"hvac_modes": ["heat"], "min_temp": 45, "max_temp": 95})
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=SOURCE, data={"climate_entity": SOURCE}, options=options)
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+    )
+    assert "off_fallback_temperature" not in {str(k) for k in result["data_schema"].schema}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"climate_entity": "climate.attic"})
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"off_fallback_temperature": error}
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"climate_entity": "climate.attic", "off_fallback_temperature": value}
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
+    assert entry.data["climate_entity"] == "climate.attic"
+    assert entry.options["off_fallback_temperature"] == value
+
+
+@pytest.mark.parametrize("options", [{}, {"off_fallback_temperature": 50}])
+async def test_options_save_with_the_thermostat_missing(hass: HomeAssistant, options: dict) -> None:
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=SOURCE, data={"climate_entity": SOURCE}, options=options)
+    entry.add_to_hass(hass)
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], _sections(windows={"window_entities": ["binary_sensor.kitchen_window"]})
+        )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options.get("off_fallback_temperature") == options.get("off_fallback_temperature")
+
+
 async def test_reconfigure_aborts_when_another_entry_has_the_thermostat(hass: HomeAssistant, thermostat: str) -> None:
     hass.states.async_set("climate.attic", "heat", {"hvac_modes": ["off", "heat"]})
     entry = MockConfigEntry(domain=DOMAIN, unique_id=SOURCE, data={"climate_entity": SOURCE}, options={"deadband": 3})
@@ -451,3 +497,27 @@ async def test_reconfigure_aborts_when_another_entry_has_the_thermostat(hass: Ho
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"climate_entity": "climate.attic"})
     assert result["type"] is FlowResultType.ABORT and result["reason"] == "already_configured"
     assert entry.unique_id == SOURCE and entry.data["climate_entity"] == SOURCE
+
+
+async def test_limits_from_before_a_unit_change_are_not_checked_against(hass: HomeAssistant) -> None:
+    """Until a thermostat reports again its limits are in the old unit: 10 °C must not be "below 45"."""
+    hass.config.units = METRIC_SYSTEM
+    for source in (SOURCE, "climate.attic"):
+        hass.states.async_set(source, "heat", {"hvac_modes": ["heat"], "min_temp": 45, "max_temp": 95})
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=SOURCE, data={"climate_entity": SOURCE}, options={"off_fallback_temperature": 10}
+    )
+    entry.add_to_hass(hass)
+    hass.data[DATA_UNIT_CHANGED] = {entry.entry_id: dt_util.utcnow()}
+    with patch(SETUP, return_value=True):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], _sections() | {"off_fallback_temperature": 10}
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+        )
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"climate_entity": "climate.attic"})
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"

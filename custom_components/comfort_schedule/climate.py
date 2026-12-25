@@ -146,7 +146,8 @@ class ComfortClimate(ComfortEntity, ClimateEntity):
 
     @property
     def native_current_temperature(self) -> float | None:
-        return self._attrs.get(ATTR_CURRENT_TEMPERATURE)
+        # (Not shown in the old unit while the thermostat hasn't reported since a unit change.)
+        return None if self.controller.temperatures_stale else self._attrs.get(ATTR_CURRENT_TEMPERATURE)
 
     @property
     def current_humidity(self) -> float | None:

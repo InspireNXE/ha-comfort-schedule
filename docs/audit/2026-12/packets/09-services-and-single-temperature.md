@@ -1,7 +1,7 @@
 # Packet 09: Comfort Schedule actions work while the thermostat is unavailable; a lone temperature picks the right side when shown Off
 
 Rating: Guided (plan first in the report). Findings: P1C-1 (Medium), P1C-2 (Low). Depends on 08. Runner: Sonnet, high.
-Files: climate.py, __init__.py (if services move there), services.yaml (only if the target shape changes), controller.py (only helpers needed), tests/test_init.py (CI only), tools/emu_test.py if possible. Line numbers are from commit 6eed68f plus earlier packets (re-find by function name). Verifier repro harness for many controller findings: C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\v1a\repro.py (run `python repro.py W:/ha-comfort-schedule`); read it for ready-made scenarios, but put regression checks in tools/emu_test.py.
+Files: climate.py, __init__.py (if services move there), services.yaml (only if the target shape changes), controller.py (only helpers needed), tests/test_init.py (CI only), tools/emu_test.py if possible. Line numbers are from commit 6eed68f plus earlier packets (re-find by function name). Verifier repro harness for many controller findings: scratchpad\v1a\repro.py (run `python repro.py W:/ha-comfort-schedule`); read it for ready-made scenarios, but put regression checks in tools/emu_test.py.
 
 ## Why
 1. P1C-1: all ten comfort_schedule.* actions are entity services on the climate entity (climate.py ~81-123), whose `available` mirrors the source thermostat (~155-158). HA's entity_service_call skips unavailable entities silently, so set_vacation / pause / set_schedule / set_hold etc. are dropped while the thermostat is offline or not yet loaded after a restart. None of them need the device.

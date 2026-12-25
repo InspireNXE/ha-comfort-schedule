@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 import importlib
 import logging
+from unittest.mock import patch
 
 import pytest
 
@@ -12,10 +13,12 @@ from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError, Unauthorized, UnknownUser
 from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_system import METRIC_SYSTEM
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed, async_mock_service
 
 from custom_components.comfort_schedule import climate
-from custom_components.comfort_schedule.const import DOMAIN
+from custom_components.comfort_schedule.const import DATA_UNIT_CHANGED, DOMAIN
+from custom_components.comfort_schedule.controller import ComfortController
 from custom_components.comfort_schedule.diagnostics import async_get_config_entry_diagnostics
 from custom_components.comfort_schedule.schedule import Period, next_change
 
@@ -831,6 +834,37 @@ async def test_unload(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     assert registry.async_get_issue(DOMAIN, f"hvac_slowdown_{entry.entry_id}_heat") is None
 
 
+async def test_no_delayed_save_after_unload(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    controller = entry.runtime_data
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    with patch.object(controller._store, "async_delay_save") as delay_save:
+        controller._save()
+    delay_save.assert_not_called()
+
+
+async def test_failed_platform_unload_keeps_saving(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    controller = entry.runtime_data
+    with patch.object(hass.config_entries, "async_unload_platforms", return_value=False):
+        assert not await hass.config_entries.async_unload(entry.entry_id)
+    with patch.object(controller._store, "async_delay_save") as delay_save:
+        controller._save()
+    delay_save.assert_called_once()
+    controller.async_stop()
+
+
+async def test_failed_setup_stops_the_controller(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    with (
+        patch.object(ComfortController, "_update_presence", side_effect=RuntimeError),
+        patch.object(ComfortController, "async_stop", autospec=True, side_effect=ComfortController.async_stop) as stop,
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    stop.assert_called()
+
+
 async def test_actions_keep_working_after_another_entry_unloads(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     hass.states.async_set(
         "climate.bedroom",
@@ -945,3 +979,46 @@ async def test_renamed_source_thermostat_is_followed(hass: HomeAssistant, entry:
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.data["climate_entity"] == "climate.hallway_main" and entry.unique_id == "climate.hallway_main"
+
+
+async def test_unit_system_change_converts_the_options_once(hass: HomeAssistant, thermostat: str) -> None:
+    hass.config.units = METRIC_SYSTEM
+    old = hass.states.get(SOURCE)
+    hass.states.async_set(SOURCE, "heat", {**old.attributes, "current_temperature": 20, "temperature": 19, "min_temp": 7, "max_temp": 35})
+    async_mock_service(hass, "climate", "set_temperature")
+    async_mock_service(hass, "climate", "set_hvac_mode")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Hallway Comfort",
+        unique_id=SOURCE,
+        # (Not the °C defaults once converted, so a seeded week can't pass for a converted one.)
+        data={
+            "climate_entity": SOURCE,
+            "initial_schedule": [[{"start": 0, "heat": 62, "cool": 78, "label": "Home"}] for _ in range(7)],
+            "unit": "°F",
+        },
+        options={"deadband": 3, "away_heat": 62, "away_cool": 80},
+    )
+    entry.add_to_hass(hass)
+    for _ in range(2):  # the second setup finds them converted already
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.data["unit"] == "°C"
+        assert dict(entry.options) == {"deadband": 1.5, "away_heat": 16.5, "away_cool": 26.5}
+        assert (entry.runtime_data.week[0][0].heat, entry.runtime_data.week[0][0].cool) == (16.5, 25.5)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_room_temperature_is_hidden_until_reported_after_a_unit_change(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    hass.data[DATA_UNIT_CHANGED] = {entry.entry_id: dt_util.utcnow()}
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    climate_id = _entity(hass, entry, "climate")
+    assert hass.states.get(climate_id).attributes.get("current_temperature") is None
+
+    state = hass.states.get(SOURCE)
+    hass.states.async_set(SOURCE, state.state, {**state.attributes, "current_temperature": 70})
+    await hass.async_block_till_done()
+    assert hass.states.get(climate_id).attributes["current_temperature"] == 70

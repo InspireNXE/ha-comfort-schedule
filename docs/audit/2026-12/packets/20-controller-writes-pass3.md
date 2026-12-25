@@ -1,7 +1,7 @@
 # Packet 20: Heat/Cool range writes, dropped write requests, late echoes, virtual Off exits, follower fallback resends, _range_seen persisted
 
 Rating: Judgment. Findings: P3A-1..P3A-5 (Medium), P3A-6, P3A-7 (Low), all verified CONFIRMED. Runner: Sonnet, high.
-Files: controller.py, tools/emu_test.py, README.md only if behaviour it describes changes. Verifier repros (setup ideas): C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p3\va\v.py; HA sources it read: ...\p3\va\dl\ (debounce.py, climate_services.py, venstar_climate.py). Finder repros: ...\scratchpad\p3a\r1-r5.py.
+Files: controller.py, tools/emu_test.py, README.md only if behaviour it describes changes. Verifier repros (setup ideas): scratchpad\p3\va\v.py; HA sources it read: ...\p3\va\dl\ (debounce.py, climate_services.py, venstar_climate.py). Finder repros: ...\scratchpad\p3a\r1-r5.py.
 
 ## Items
 1. P3A-1: a device in heat_cool that takes no range gets low/high (rejected forever).

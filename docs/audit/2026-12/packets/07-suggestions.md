@@ -1,7 +1,7 @@
 # Packet 07: Schedule suggestions record the right baseline and apply only what they describe
 
 Rating: Mechanical. Findings: P1D-2, P1D-3 (Medium), P1D-4, P1D-5, P1D-6, P1D-7, P1B-4 (Low). Depends on 06. Runner: Sonnet, medium.
-Files: suggestions.py, controller.py (the record call ~1100-1111, `async_apply_suggestion` ~1273-1283, `_prepare_heat_only_schedule` ~1198-1208), tools/emu_test.py. Line numbers are from commit 6eed68f plus earlier packets (re-find by function name). Verifier repro harness for many controller findings: C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\v1a\repro.py (run `python repro.py W:/ha-comfort-schedule`); read it for ready-made scenarios, but put regression checks in tools/emu_test.py.
+Files: suggestions.py, controller.py (the record call ~1100-1111, `async_apply_suggestion` ~1273-1283, `_prepare_heat_only_schedule` ~1198-1208), tools/emu_test.py. Line numbers are from commit 6eed68f plus earlier packets (re-find by function name). Verifier repro harness for many controller findings: scratchpad\v1a\repro.py (run `python repro.py W:/ha-comfort-schedule`); read it for ready-made scenarios, but put regression checks in tools/emu_test.py.
 
 ## Why and changes
 1. P1D-2: `Suggestions.apply` (~190-191) moves any later same-label block in the group, ignoring `suggestion["was"]` (Mon-Thu Wake 6:00, Fri Wake 8:00: applying "Start Wake at 5:30" also moves Friday). Fix: move only blocks with `p.start == suggestion["was"]`.

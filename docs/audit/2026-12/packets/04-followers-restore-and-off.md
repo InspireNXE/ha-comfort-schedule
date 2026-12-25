@@ -1,7 +1,7 @@
 # Packet 04: Followers follow the main thermostat into Off, out of restores, and back after direct changes
 
 Rating: Mechanical. Findings: P1A-8, P1A-10 (Medium), P1A-12 (Low). Depends on 03. Runner: Sonnet, medium.
-Files: controller.py (follower helpers, `_async_write_once`, `_async_write_followers`, wall mode branch of `_source_changed`), tools/emu_test.py. Line numbers are from commit 6eed68f plus earlier packets (re-find by function name). Verifier repro harness for many controller findings: C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\v1a\repro.py (run `python repro.py W:/ha-comfort-schedule`); read it for ready-made scenarios, but put regression checks in tools/emu_test.py.
+Files: controller.py (follower helpers, `_async_write_once`, `_async_write_followers`, wall mode branch of `_source_changed`), tools/emu_test.py. Line numbers are from commit 6eed68f plus earlier packets (re-find by function name). Verifier repro harness for many controller findings: scratchpad\v1a\repro.py (run `python repro.py W:/ha-comfort-schedule`); read it for ready-made scenarios, but put regression checks in tools/emu_test.py.
 
 ## Why
 1. P1A-8: main turned Off at the wall: `_source_changed` (~2431-2433) only calls `_async_set_follower_modes(new.state)`, which skips followers without native Off (~1982-1983). `_async_write_followers` (~2245-2250) then skips such a follower assuming it is parked at the Off fallback. Result: follower keeps heating at a frozen set point. The card path (`async_set_mode(OFF)`) correctly calls `_async_set_followers_off` (~1832).

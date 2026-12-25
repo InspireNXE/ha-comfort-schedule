@@ -49,7 +49,7 @@ from .const import (
     SERVICE_SET_VACATION,
     STORAGE_VERSION,
 )
-from .controller import ComfortController, sync_source_entity
+from .controller import ComfortController, async_convert_units, sync_source_entity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,23 +73,31 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: ComfortConfigEntry) -> bool:
     # A thermostat renamed while we weren't running: move the entry to it before anything reads its id.
     sync_source_entity(hass, entry)
+    # Before the controller reads the options, and before the update listener (which would reload).
+    await async_convert_units(hass, entry)
     controller = ComfortController(hass, entry)
     await controller.async_load()
     entry.runtime_data = controller
     _async_register_services(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    controller.async_start()
+    try:
+        controller.async_start()
+    except Exception:
+        controller.async_stop()  # nothing unloads a failed setup: don't leave it listening
+        raise
     entry.async_on_unload(controller.async_stop)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ComfortConfigEntry) -> bool:
-    # A reload starts the replacement controller immediately after unloading. Await the save
-    # so it cannot read the previous file before the window phase/plan state reaches storage.
-    await entry.runtime_data.async_save_now()
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unloaded:
+    if unloaded:  # (else the controller keeps running, and saving)
+        # Stop first, so nothing schedules a save behind the final one. A reload starts the
+        # replacement controller immediately after unloading: await the save so it cannot read
+        # the previous file before the window phase/plan state reaches storage.
+        entry.runtime_data.async_stop()
+        await entry.runtime_data.async_save_now()
         # Raised again on the next start if they still apply; a disabled entry shouldn't leave them.
         _delete_issues(hass, entry.entry_id)
     return unloaded

@@ -1,7 +1,7 @@
 # Packet 19: Learning baseline (tiny samples, mid-run recoveries), unit change while running, upgrade-day coverage, filter reset save, open-warning numbers
 
 Rating: Mechanical. Findings: P3E-1, P3E-2 (Medium), P3E-3, P3E-4, P3E-5, P3E-6 (Low), all verified CONFIRMED (regressions or missed cases of packet 16). Runner: Sonnet, high.
-Files: health.py, runtime.py, controller.py (small hooks named below only), tools/emu_test.py. Verifier sequences (read for setup ideas): C:\Users\steven.downer\AppData\Local\Temp\claude\s\062833366150\scratchpad\p3\ve\v.py. Stored data is real users' data: old data must still load.
+Files: health.py, runtime.py, controller.py (small hooks named below only), tools/emu_test.py. Verifier sequences (read for setup ideas): scratchpad\p3\ve\v.py. Stored data is real users' data: old data must still load.
 
 ## Items
 1. P3E-1 + P3E-2 (one change, same lines in health.py update/_run_ended):
