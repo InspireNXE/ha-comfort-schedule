@@ -37,7 +37,7 @@ jobs:
         with:
           # The newest test harness (and Home Assistant) needs this.
           python-version: "3.14"
-      - run: pip install pytest-homeassistant
+      - run: pip install "pytest-homeassistant[bluetooth]"
       - run: pytest
 
   hacs:

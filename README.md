@@ -297,7 +297,7 @@ For a log of every write, add `custom_components.comfort_schedule: debug` under 
 `python tools/run_emu.py` runs the scenario tests. `tools/` also has browser test pages that need nothing installed on Windows (see [`tools/README.md`](https://github.com/InspireNXE/ha-comfort-schedule/blob/main/tools/README.md)). `tests/` runs against a real Home Assistant on Linux or macOS:
 
 ```bash
-pip install pytest-homeassistant
+pip install "pytest-homeassistant[bluetooth]"
 pytest
 ```
 
